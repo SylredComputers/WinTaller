@@ -4315,6 +4315,7 @@ $script:form.add_FormClosing({
     }
     # Los análisis de Sylred los hace su servicio: siguen aunque se cierre WinTaller.
     try { Stop-AvAll } catch { }
+    try { Stop-BackgroundCalls } catch { }
 })
 
 $rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -7907,8 +7908,34 @@ function Update-EquipoList {
     if ($script:btnEqUndo) { $script:btnEqUndo.Enabled = $false }
 }
 
+# La detección (Get-HardwareProfile) va en segundo plano; Complete-EquipoTab pinta.
+$script:eqDetecting = $false
 function Update-EquipoTab {
-    $script:hardware = Get-HardwareProfile
+    if ($script:eqDetecting) { return }
+    $script:eqDetecting = $true
+    $script:statusLabel.Text = 'Detectando el equipo...'
+    Show-TabBusy $tabEquipo 'Detectando el hardware y la configuración del equipo...'
+    try {
+        Start-BackgroundCall -Name 'Detección del equipo' -Functions @('Get-HardwareProfile') `
+            -Command '$perfil = Get-HardwareProfile; [pscustomobject]@{ Profile = $perfil }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-EquipoTab $Result $ErrorMessage }
+    } catch {
+        Complete-EquipoTab $null $_.Exception.Message
+    }
+}
+
+function Complete-EquipoTab {
+    param($Result, [string]$ErrorMessage)
+    $script:eqDetecting = $false
+    Hide-TabBusy $tabEquipo
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result -or -not $Result.Profile) {
+        if (-not $ErrorMessage) { $ErrorMessage = 'no se obtuvo el perfil del equipo' }
+        Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('ERROR detectando el equipo: ' + $ErrorMessage)
+        return
+    }
+    $script:hardware = $Result.Profile
     $script:equipoDetected = $true
     $tipo = 'Sobremesa'
     if ($script:hardware.IsLaptop) { $tipo = 'Portátil' }
@@ -9026,15 +9053,10 @@ Update-AppList
 
 $btnEqDetect.add_Click({
     if ($script:busy) { return }
-    $script:form.UseWaitCursor = $true
-    [System.Windows.Forms.Application]::DoEvents()
     try {
         Update-EquipoTab
-        $script:statusLabel.Text = 'Equipo detectado de nuevo'
     } catch {
         Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
-    } finally {
-        $script:form.UseWaitCursor = $false
     }
 })
 
@@ -9132,10 +9154,8 @@ function Get-DeviceClassText {
     return $Code
 }
 
-function Update-DeviceInventory {
-    param([switch]$Force)
-    if ($script:drvLoaded -and -not $Force) { return }
-
+# Lee los componentes y sus drivers. No toca la interfaz: se ejecuta en segundo plano.
+function Get-DeviceInventory {
     $conductores = @{}
     try {
         foreach ($c in @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue)) {
@@ -9233,7 +9253,13 @@ function Update-DeviceInventory {
         }
     }
 
-    $script:drvDevices = @($lista | Sort-Object @{ Expression = { if ($_.IsProblem) { 0 } else { 1 } } }, @{ Expression = { $_.Name } })
+    return @($lista | Sort-Object @{ Expression = { if ($_.IsProblem) { 0 } else { 1 } } }, @{ Expression = { $_.Name } })
+}
+
+function Update-DeviceInventory {
+    param([switch]$Force)
+    if ($script:drvLoaded -and -not $Force) { return }
+    $script:drvDevices = @(Get-DeviceInventory)
     $script:drvLoaded = $true
 }
 
@@ -9353,35 +9379,72 @@ function Update-DriverList {
     Update-DriverButtons
 }
 
-function Update-DriverTab {
-    if (-not $script:drvLoaded) {
-        $script:form.UseWaitCursor = $true
-        $script:statusLabel.Text = 'Analizando los componentes del equipo...'
-        [System.Windows.Forms.Application]::DoEvents()
-        try {
-            Update-DeviceInventory -Force
-            try {
-                $equipo = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
-                if ($equipo) {
-                    Add-TabLog $script:drvLog ('Fabricante y modelo: {0} {1}.' -f $equipo.Manufacturer, $equipo.Model)
-                }
-            } catch { }
+# Lectura de componentes en segundo plano. Motivo: Inicial (al abrir la pestaña),
+# Actualizar (botón) o TrasInstalar (después de instalar drivers).
+$script:drvLoading = $false
+$script:drvLoadReason = ''
+function Start-DriverInventory {
+    param([ValidateSet('Inicial', 'Actualizar', 'TrasInstalar')][string]$Motivo)
+    if ($script:drvLoading) { return }
+    $script:drvLoading = $true
+    $script:drvLoadReason = $Motivo
+    $texto = 'Analizando los componentes del equipo y sus drivers...'
+    if ($Motivo -ne 'Inicial') { $texto = 'Actualizando la lista de componentes...' }
+    $script:statusLabel.Text = $texto
+    Show-TabBusy $tabDrivers $texto
+    try {
+        Start-BackgroundCall -Name 'Componentes y drivers' -Functions @('Get-DeviceInventory') `
+            -Command '$equipo = $null; try { $equipo = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1 Manufacturer, Model } catch { }; [pscustomobject]@{ Devices = @(Get-DeviceInventory); Equipo = $equipo }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-DriverInventory $Result $ErrorMessage }
+    } catch {
+        Complete-DriverInventory $null $_.Exception.Message
+    }
+}
+
+function Complete-DriverInventory {
+    param($Result, [string]$ErrorMessage)
+    $motivo = $script:drvLoadReason
+    $script:drvLoading = $false
+    Hide-TabBusy $tabDrivers
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result) {
+        if ($motivo -eq 'Actualizar') {
+            Add-TabLog $script:drvLog ('No se pudo actualizar la lista: {0}' -f $ErrorMessage) 'ERROR'
+            $script:statusLabel.Text = 'Error al actualizar'
+        } else {
+            Add-TabLog $script:drvLog ('No se pudo analizar el equipo: {0}' -f $ErrorMessage) 'ERROR'
+        }
+        Write-Diag ('ERROR analizando dispositivos: ' + $ErrorMessage)
+        if ($null -eq $script:drvDevices) { $script:drvDevices = @() }
+        Show-DriverSummary
+        return
+    }
+    $script:drvDevices = @($Result.Devices)
+    $script:drvLoaded = $true
+    $conProblemas = @($script:drvDevices | Where-Object { $_.IsProblem }).Count
+    switch ($motivo) {
+        'Inicial' {
+            if ($Result.Equipo) {
+                Add-TabLog $script:drvLog ('Fabricante y modelo: {0} {1}.' -f $Result.Equipo.Manufacturer, $Result.Equipo.Model)
+            }
             Add-TabLog $script:drvLog ('Componentes detectados: {0}.' -f $script:drvDevices.Count)
-            $conProblemas = @($script:drvDevices | Where-Object { $_.IsProblem }).Count
             if ($conProblemas -gt 0) {
                 Add-TabLog $script:drvLog ('Componentes con problemas: {0}. Pulsa "Buscar en Windows Update" para ver si hay driver disponible.' -f $conProblemas) 'WARN'
             } else {
                 Add-TabLog $script:drvLog 'Todos los componentes tienen driver y funcionan correctamente.' 'OK'
             }
-        } catch {
-            Add-TabLog $script:drvLog ('No se pudo analizar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
-            Write-Diag ('ERROR analizando dispositivos: ' + $_.Exception.ToString())
-        } finally {
-            $script:form.UseWaitCursor = $false
-            $script:statusLabel.Text = 'Listo'
+        }
+        'Actualizar' {
+            Add-TabLog $script:drvLog ('Lista actualizada: {0} componentes, {1} con problemas.' -f $script:drvDevices.Count, $conProblemas) 'OK'
+        }
+        default {
+            Add-TabLog $script:drvLog ('Lista de componentes actualizada: {0} componentes, {1} con problemas.' -f $script:drvDevices.Count, $conProblemas)
         }
     }
+    Show-DriverSummary
+}
 
+function Show-DriverSummary {
     $conProblemas = @($script:drvDevices | Where-Object { $_.IsProblem }).Count
     $script:lblDrvEstado.Text = ('{0} componentes  |  {1} con problemas' -f $script:drvDevices.Count, $conProblemas)
 
@@ -9392,6 +9455,14 @@ function Update-DriverTab {
         }
         Update-DriverList
     }
+}
+
+function Update-DriverTab {
+    if (-not $script:drvLoaded) {
+        Start-DriverInventory -Motivo 'Inicial'
+        return
+    }
+    Show-DriverSummary
 }
 
 function Start-DriverChild {
@@ -9685,7 +9756,7 @@ function Step-DriverQueue {
         Add-TabLog $script:drvLog 'Windows necesita reiniciar para terminar de aplicar los drivers.' 'WARN'
     }
 
-    try { Update-DeviceInventory -Force } catch { }
+    try { Start-DriverInventory -Motivo 'TrasInstalar' } catch { }
 
     $script:statusLabel.Text = 'Instalación de drivers terminada'
 
@@ -9785,7 +9856,7 @@ function Install-DriverFromInf {
         if ($codigo -eq 0 -or $codigo -eq 3010) {
             Add-TabLog $script:drvLog 'Driver instalado correctamente.' 'OK'
             if ($codigo -eq 3010) { Add-TabLog $script:drvLog 'Windows pide reiniciar para terminar.' 'WARN' }
-            try { Update-DeviceInventory -Force } catch { }
+            try { Start-DriverInventory -Motivo 'TrasInstalar' } catch { }
             [void][System.Windows.Forms.MessageBox]::Show(
                 'Driver instalado. Reinicia el equipo si Windows lo pide.',
                 "$script:AppName - drivers", 'OK', 'Information')
@@ -9991,22 +10062,7 @@ $btnDrvSupport.add_Click({ Open-ManufacturerSupport })
 
 $btnDrvRefresh.add_Click({
     if ($script:drvProcess) { return }
-    $script:form.UseWaitCursor = $true
-    $script:statusLabel.Text = 'Actualizando la lista de componentes...'
-    [System.Windows.Forms.Application]::DoEvents()
-    try {
-        Update-DeviceInventory -Force
-        $conProblemas = @($script:drvDevices | Where-Object { $_.IsProblem }).Count
-        $script:lblDrvEstado.Text = ('{0} componentes  |  {1} con problemas' -f $script:drvDevices.Count, $conProblemas)
-        if ($script:drvMode -ne 'Drivers') { Update-DriverList }
-        Add-TabLog $script:drvLog ('Lista actualizada: {0} componentes, {1} con problemas.' -f $script:drvDevices.Count, $conProblemas) 'OK'
-        $script:statusLabel.Text = 'Listo'
-    } catch {
-        Add-TabLog $script:drvLog ('No se pudo actualizar la lista: {0}' -f $_.Exception.Message) 'ERROR'
-        $script:statusLabel.Text = 'Error al actualizar'
-    } finally {
-        $script:form.UseWaitCursor = $false
-    }
+    Start-DriverInventory -Motivo 'Actualizar'
 })
 
 $btnDrvSave.add_Click({ Save-LogBox $script:drvLog 'drivers' })
@@ -12025,18 +12081,35 @@ function Get-SecurityLevelColor {
     return [System.Drawing.Color]::FromArgb(60, 60, 60)
 }
 
+# La revisión (Get-SecurityChecks) va en segundo plano; Complete-SecurityChecks pinta.
+$script:secChecking = $false
 function Update-SecurityChecks {
-    $script:form.UseWaitCursor = $true
+    if ($script:secChecking) { return }
+    $script:secChecking = $true
     $script:statusLabel.Text = 'Revisando la seguridad del equipo...'
-    [System.Windows.Forms.Application]::DoEvents()
+    Show-TabBusy $tabSeguridad 'Revisando la seguridad del equipo (antivirus, firewall, actualizaciones...)'
     try {
-        $script:secChecks = @(Get-SecurityChecks)
+        Start-BackgroundCall -Name 'Revisión de seguridad' -Functions @('Get-SecurityChecks') `
+            -Variables @{ hardware = $script:hardware; secDefenderOk = $false
+                StartupApprovedHKCU = $script:StartupApprovedHKCU; StartupApprovedHKLM = $script:StartupApprovedHKLM } `
+            -Command '$revision = @(Get-SecurityChecks); [pscustomobject]@{ Checks = $revision; DefenderOk = [bool]$script:secDefenderOk }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-SecurityChecks $Result $ErrorMessage }
     } catch {
+        Complete-SecurityChecks $null $_.Exception.Message
+    }
+}
+
+function Complete-SecurityChecks {
+    param($Result, [string]$ErrorMessage)
+    $script:secChecking = $false
+    Hide-TabBusy $tabSeguridad
+    $script:statusLabel.Text = 'Listo'
+    if ($Result) {
+        $script:secChecks = @($Result.Checks)
+        $script:secDefenderOk = [bool]$Result.DefenderOk
+    } else {
         $script:secChecks = @()
-        Add-TabLog $script:secLog ('No se pudo completar la revisión: {0}' -f $_.Exception.Message) 'ERROR'
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:statusLabel.Text = 'Listo'
+        Add-TabLog $script:secLog ('No se pudo completar la revisión: {0}' -f $ErrorMessage) 'ERROR'
     }
 
     $script:secList.BeginUpdate()
@@ -12080,6 +12153,7 @@ function Update-SecurityChecks {
     foreach ($chk in @($script:secChecks | Where-Object { $_.Level -eq 'BAD' -or $_.Level -eq 'WARN' })) {
         Add-TabLog $script:secLog ('{0}: {1}' -f $chk.Name, $chk.Value) $(if ($chk.Level -eq 'BAD') { 'ERROR' } else { 'WARN' })
     }
+    Update-SecurityButtons
 }
 
 function Get-ThreatStatusText {
@@ -14793,24 +14867,49 @@ function Show-PortList {
     Update-PortButtons
 }
 
+# El escaneo (Get-OpenPorts) va en segundo plano: la ventana sigue respondiendo.
+# Al terminar, Complete-PortsScan pinta la lista y el resumen.
+$script:ptScanning = $false
 function Update-PortsTab {
+    if ($script:ptScanning) { return }
     $script:ptLoaded = $true
-    $script:form.UseWaitCursor = $true
+    $script:ptScanning = $true
     $script:btnPtScan.Enabled = $false
     $script:statusLabel.Text = 'Escaneando los puertos abiertos...'
-    [System.Windows.Forms.Application]::DoEvents()
+    Show-TabBusy $tabPuertos 'Buscando los puertos abiertos y los programas que los usan...'
+    # Copia de la caché de firmas: la pestaña Inicio también la usa.
+    $copiaFirmas = @{}
+    foreach ($k in @($script:signatureCache.Keys)) { $copiaFirmas[$k] = $script:signatureCache[$k] }
     try {
-        $escaneo = Get-OpenPorts
-        $script:ptEntries = @($escaneo.Ports)
-        $script:ptFirewall = $escaneo.Firewall
+        Start-BackgroundCall -Name 'Escaneo de puertos' `
+            -Functions @('Get-OpenPorts', 'Get-ListeningEndpoints', 'Get-FirewallContext', 'Get-FirewallInboundRules',
+                'Test-FirewallRuleMatch', 'Get-PortKnowledge', 'Get-FileSignatureInfo', 'Test-LoopbackAddress', 'Get-PortBlockRuleName') `
+            -Variables @{ PortKnowledge = $script:PortKnowledge; signatureCache = $copiaFirmas; IsAdmin = $script:IsAdmin } `
+            -Command '$escaneo = Get-OpenPorts; [pscustomobject]@{ Scan = $escaneo; Cache = $script:signatureCache }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PortsScan $Result $ErrorMessage }
     } catch {
+        Complete-PortsScan $null $_.Exception.Message
+    }
+}
+
+function Complete-PortsScan {
+    param($Result, [string]$ErrorMessage)
+    $script:ptScanning = $false
+    Hide-TabBusy $tabPuertos
+    $script:btnPtScan.Enabled = $true
+    $script:statusLabel.Text = 'Listo'
+    if ($Result -and $Result.Scan) {
+        $script:ptEntries = @($Result.Scan.Ports)
+        $script:ptFirewall = $Result.Scan.Firewall
+        if ($Result.Cache -is [hashtable]) {
+            foreach ($k in @($Result.Cache.Keys)) {
+                if (-not $script:signatureCache.ContainsKey($k)) { $script:signatureCache[$k] = $Result.Cache[$k] }
+            }
+        }
+    } else {
         $script:ptEntries = @()
-        Add-TabLog $script:ptLog ('No se pudo completar el escaneo: {0}' -f $_.Exception.Message) 'ERROR'
-        Write-Diag ('ERROR escaneando puertos: ' + $_.Exception.ToString())
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:btnPtScan.Enabled = $true
-        $script:statusLabel.Text = 'Listo'
+        Add-TabLog $script:ptLog ('No se pudo completar el escaneo: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('ERROR escaneando puertos: ' + $ErrorMessage)
     }
 
     Show-PortList
@@ -14850,6 +14949,7 @@ function Update-PortsTab {
     if (-not $script:IsAdmin) {
         Add-TabLog $script:ptLog 'Sin permisos de administrador no se ve la ruta de algunos programas del sistema.'
     }
+    try { Show-PortDetail } catch { }
 }
 
 function Show-PortDetail {
@@ -15541,28 +15641,71 @@ function Get-PrivacyAdvice {
 
 # Escanea el equipo y rellena la lista. Los recomendados que siguen activos
 # quedan marcados.
+# El escaneo va en segundo plano. Los bloques Detect del catálogo pertenecen a la
+# ventana y no se pueden ejecutar en otro hilo: allí se recrean desde su texto
+# sobre una copia de cada elemento, y al terminar cada fila se enlaza de nuevo
+# con el elemento original del catálogo por su posición.
+$script:pvScanning = $false
+$script:PrivacyScanCommand = @'
+Update-PrivacyCache
+$filas = New-Object System.Collections.ArrayList
+$i = 0
+foreach ($original in @($privCatalog)) {
+    $item = $original.PSObject.Copy()
+    if ($item.Detect) { $item.Detect = [scriptblock]::Create($item.Detect.ToString()) }
+    $estado = Get-PrivacyItemState $item
+    if ($estado.Present -and @($estado.Components).Count -gt 0) {
+        [void]$filas.Add([pscustomobject]@{ Index = $i; Item = $null; State = $estado })
+    }
+    $i++
+}
+foreach ($item in @(Get-PrivacyGenericItems)) {
+    $estado = Get-PrivacyItemState $item
+    if ($estado.Present -and @($estado.Components).Count -gt 0) {
+        [void]$filas.Add([pscustomobject]@{ Index = -1; Item = $item; State = $estado })
+    }
+}
+[pscustomobject]@{ Rows = $filas.ToArray(); Svc = $script:privSvc; Tasks = $script:privTasks }
+'@
+
 function Update-PrivacyTab {
+    if ($script:pvScanning) { return }
     $script:pvLoaded = $true
-    $script:form.UseWaitCursor = $true
+    $script:pvScanning = $true
     $script:btnPvScan.Enabled = $false
     $script:statusLabel.Text = 'Buscando telemetría en el equipo...'
-    [System.Windows.Forms.Application]::DoEvents()
-    $filas = New-Object System.Collections.ArrayList
+    Show-TabBusy $tabPrivacidad 'Buscando la telemetría activa de Windows y de los programas...'
     try {
-        Update-PrivacyCache
-        $elementos = @($script:privCatalog) + @(Get-PrivacyGenericItems)
-        foreach ($item in $elementos) {
-            $estado = Get-PrivacyItemState $item
-            if (-not $estado.Present -or @($estado.Components).Count -eq 0) { continue }
-            [void]$filas.Add([pscustomobject]@{ Item = $item; State = $estado })
-        }
+        Start-BackgroundCall -Name 'Escaneo de telemetría' `
+            -Functions @('Update-PrivacyCache', 'Get-PrivacyItemState', 'Get-PrivacyGenericItems') `
+            -Variables @{ privCatalog = $script:privCatalog; CriticalServices = $script:CriticalServices
+                privKeywordPattern = $script:privKeywordPattern; privSvc = @{}; privTasks = @() } `
+            -Command $script:PrivacyScanCommand `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PrivacyScan $Result $ErrorMessage }
     } catch {
-        Add-TabLog $script:pvLog ('No se pudo completar el escaneo: {0}' -f $_.Exception.Message) 'ERROR'
-        Write-Diag ('ERROR escaneando la telemetría: ' + $_.Exception.ToString())
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:btnPvScan.Enabled = $true
-        $script:statusLabel.Text = 'Listo'
+        Complete-PrivacyScan $null $_.Exception.Message
+    }
+}
+
+function Complete-PrivacyScan {
+    param($Result, [string]$ErrorMessage)
+    $script:pvScanning = $false
+    Hide-TabBusy $tabPrivacidad
+    $script:btnPvScan.Enabled = $true
+    $script:statusLabel.Text = 'Listo'
+    $filas = New-Object System.Collections.ArrayList
+    if ($Result) {
+        if ($Result.Svc -is [hashtable]) { $script:privSvc = $Result.Svc }
+        $script:privTasks = @($Result.Tasks)
+        $catalogo = @($script:privCatalog)
+        foreach ($r in @($Result.Rows)) {
+            $item = $r.Item
+            if ($r.Index -ge 0 -and $r.Index -lt $catalogo.Count) { $item = $catalogo[$r.Index] }
+            if ($item) { [void]$filas.Add([pscustomobject]@{ Item = $item; State = $r.State }) }
+        }
+    } else {
+        Add-TabLog $script:pvLog ('No se pudo completar el escaneo: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('ERROR escaneando la telemetría: ' + $ErrorMessage)
     }
 
     $script:pvList.BeginUpdate()
@@ -15774,7 +15917,7 @@ Set-SubTabOrder $script:subProteccion @($tabSeguridad, $tabAntivirus, $tabPuerto
 # ventana no puede repintarse. Se tapa la subpestaña con un aviso de lo que se
 # está haciendo, se pinta antes de empezar y se anota cuánto ha tardado.
 function New-LoadingOverlay {
-    param([string]$Message)
+    param([string]$Message, [switch]$Background)
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = 'Fill'
     $panel.BackColor = [System.Drawing.Color]::FromArgb(245, 245, 247)
@@ -15784,9 +15927,153 @@ function New-LoadingOverlay {
     $texto.UseMnemonic = $false
     $texto.Font = New-Object System.Drawing.Font('Segoe UI', 13)
     $texto.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
-    $texto.Text = ('{0}{1}{1}Puede tardar unos segundos. La ventana responderá al terminar.' -f $Message, [Environment]::NewLine)
+    $aviso = 'Puede tardar unos segundos. La ventana responderá al terminar.'
+    if ($Background) { $aviso = 'Puede tardar unos segundos. Mientras tanto puedes usar las demás pestañas.' }
+    $texto.Text = ('{0}{1}{1}{2}' -f $Message, [Environment]::NewLine, $aviso)
     $panel.Controls.Add($texto)
+    if ($Background) {
+        # En segundo plano la ventana sigue respondiendo y la barra se anima.
+        $barra = New-Object System.Windows.Forms.ProgressBar
+        $barra.Style = 'Marquee'
+        $barra.MarqueeAnimationSpeed = 30
+        $barra.Dock = 'Bottom'
+        $barra.Height = 6
+        $panel.Controls.Add($barra)
+    }
     return $panel
+}
+
+# Cartel sobre una subpestaña mientras su trabajo va en segundo plano.
+$script:busyOverlays = @{}
+function Show-TabBusy {
+    param($Page, [string]$Message)
+    Hide-TabBusy $Page
+    try {
+        $cartel = New-LoadingOverlay $Message -Background
+        $Page.Controls.Add($cartel)
+        $cartel.BringToFront()
+        $cartel.Refresh()
+        $script:busyOverlays[$Page.Text] = $cartel
+    } catch { }
+}
+
+function Hide-TabBusy {
+    param($Page)
+    $cartel = $script:busyOverlays[$Page.Text]
+    if (-not $cartel) { return }
+    $script:busyOverlays.Remove($Page.Text)
+    try { $Page.Controls.Remove($cartel) } catch { }
+    try { $cartel.Dispose() } catch { }
+}
+
+# --- Trabajo en segundo plano -------------------------------------------------
+# Ejecuta funciones del propio script en un runspace aparte para que la ventana
+# no se bloquee. Las funciones que se pasan no deben tocar la interfaz; reciben
+# copia de las variables indicadas. Al terminar, OnComplete se ejecuta en la
+# ventana con el resultado (último objeto devuelto) o con el mensaje de error.
+$script:bgJobs = New-Object System.Collections.Generic.List[object]
+$script:bgTimer = New-Object System.Windows.Forms.Timer
+$script:bgTimer.Interval = 250
+$script:bgTimer.add_Tick({ Step-BackgroundCalls })
+
+# Funciones indicadas más todas las del script a las que llaman (recursivo).
+function Get-FunctionClosure {
+    param([string[]]$Names)
+    $todas = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $pendientes = New-Object 'System.Collections.Generic.Queue[string]'
+    foreach ($n in $Names) { $pendientes.Enqueue($n) }
+    while ($pendientes.Count -gt 0) {
+        $n = $pendientes.Dequeue()
+        $f = Get-Item -LiteralPath ('function:' + $n) -ErrorAction SilentlyContinue
+        if (-not $f) { continue }
+        if (-not $todas.Add($n)) { continue }
+        $llamadas = $f.ScriptBlock.Ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true)
+        foreach ($c in $llamadas) {
+            $nombre = $c.GetCommandName()
+            if ($nombre -and -not $todas.Contains($nombre)) { $pendientes.Enqueue($nombre) }
+        }
+    }
+    return @($todas)
+}
+
+function Start-BackgroundCall {
+    param(
+        [string]$Name,
+        [string[]]$Functions,
+        [hashtable]$Variables = @{},
+        [string]$Command,
+        [scriptblock]$OnComplete
+    )
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    # Variables que usan las funciones comunes (Write-Diag, comprobaciones de administrador).
+    foreach ($k in @('DiagFile', 'DiagFallback', 'IsAdmin', 'AppName', 'WinBuild')) {
+        if (-not $Variables.ContainsKey($k)) { $Variables[$k] = Get-Variable -Name $k -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
+    }
+    foreach ($f in (Get-FunctionClosure $Functions)) {
+        $definicion = (Get-Item -LiteralPath ('function:' + $f) -ErrorAction Stop).Definition
+        $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($f, $definicion)))
+    }
+    foreach ($k in $Variables.Keys) {
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($k, $Variables[$k], '')))
+    }
+    $rs = $null
+    $ps = $null
+    try {
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+        $rs.Open()
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($Command)
+        $handle = $ps.BeginInvoke()
+    } catch {
+        if ($ps) { try { $ps.Dispose() } catch { } }
+        if ($rs) { try { $rs.Dispose() } catch { } }
+        throw
+    }
+    $script:bgJobs.Add([pscustomobject]@{
+        Name = $Name; PS = $ps; Runspace = $rs; Handle = $handle; OnComplete = $OnComplete
+        Watch = [System.Diagnostics.Stopwatch]::StartNew()
+    })
+    $script:bgTimer.Start()
+}
+
+function Step-BackgroundCalls {
+    foreach ($job in @($script:bgJobs.ToArray())) {
+        if (-not $job.Handle.IsCompleted) { continue }
+        [void]$script:bgJobs.Remove($job)
+        $resultado = $null
+        $motivo = ''
+        try {
+            $salida = $job.PS.EndInvoke($job.Handle)
+            if ($salida -and $salida.Count -gt 0) { $resultado = $salida[$salida.Count - 1] }
+            if ($null -eq $resultado -and $job.PS.Streams.Error.Count -gt 0) { $motivo = [string]$job.PS.Streams.Error[0] }
+        } catch {
+            $ex = $_.Exception
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            $motivo = $ex.Message
+        } finally {
+            try { $job.PS.Dispose() } catch { }
+            try { $job.Runspace.Dispose() } catch { }
+        }
+        if ($null -eq $resultado -and -not $motivo) { $motivo = 'no se ha obtenido ningún resultado' }
+        $job.Watch.Stop()
+        Write-Diag ('Trabajo en segundo plano "{0}" terminado en {1:N2} s.' -f $job.Name, $job.Watch.Elapsed.TotalSeconds)
+        try {
+            & $job.OnComplete $resultado $motivo
+        } catch {
+            Write-Diag ('ERROR al terminar "{0}": {1}' -f $job.Name, $_.Exception.ToString())
+        }
+    }
+    if ($script:bgJobs.Count -eq 0) { $script:bgTimer.Stop() }
+}
+
+# Se llama al cerrar la ventana: cancela lo que siga en marcha.
+function Stop-BackgroundCalls {
+    try { $script:bgTimer.Stop() } catch { }
+    foreach ($job in @($script:bgJobs.ToArray())) {
+        try { [void]$job.PS.BeginStop($null, $null) } catch { }
+    }
+    $script:bgJobs.Clear()
 }
 
 function Invoke-TabLoad {
@@ -15857,13 +16144,12 @@ function Invoke-TabActivated {
             $script:eqSplit.SplitterDistance = 650
         } catch { }
         if ($script:equipoDetected) { return }
-        Invoke-TabLoad $tabEquipo 'Detectando el hardware y la configuración del equipo...' {
-            try {
-                Update-EquipoTab
-            } catch {
-                Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
-                Write-Diag ('ERROR detectando el equipo: ' + $_.Exception.ToString())
-            }
+        # La detección va en segundo plano con su cartel (ver Update-EquipoTab).
+        try {
+            Update-EquipoTab
+        } catch {
+            Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
+            Write-Diag ('ERROR detectando el equipo: ' + $_.Exception.ToString())
         }
         return
     }
@@ -15883,11 +16169,8 @@ function Invoke-TabActivated {
             $script:drvSplit.Panel2MinSize = 380
             $script:drvSplit.SplitterDistance = 510
         } catch { }
-        if ($script:drvLoaded) {
-            Update-DriverTab
-        } else {
-            Invoke-TabLoad $tabDrivers 'Analizando los componentes del equipo y sus drivers...' { Update-DriverTab }
-        }
+        # Si aún no se ha leído, la lectura va en segundo plano con su cartel.
+        Update-DriverTab
         return
     }
 
@@ -15909,11 +16192,10 @@ function Invoke-TabActivated {
             $script:ptSplit.SplitterDistance = 700
         } catch { }
         if (-not $script:ptLoaded) {
-            Invoke-TabLoad $tabPuertos 'Buscando los puertos abiertos y los programas que los usan...' {
-                try { Update-PortsTab } catch {
-                    Add-TabLog $script:ptLog ('No se pudieron leer los puertos: {0}' -f $_.Exception.Message) 'ERROR'
-                    Write-Diag ('ERROR en la pestaña Puertos: ' + $_.Exception.ToString())
-                }
+            # Escanea en segundo plano con su propio cartel (ver Update-PortsTab).
+            try { Update-PortsTab } catch {
+                Add-TabLog $script:ptLog ('No se pudieron leer los puertos: {0}' -f $_.Exception.Message) 'ERROR'
+                Write-Diag ('ERROR en la pestaña Puertos: ' + $_.Exception.ToString())
             }
         }
         return
@@ -15926,11 +16208,10 @@ function Invoke-TabActivated {
             $script:pvSplit.SplitterDistance = 680
         } catch { }
         if (-not $script:pvLoaded) {
-            Invoke-TabLoad $tabPrivacidad 'Buscando la telemetría activa de Windows y de los programas...' {
-                try { Update-PrivacyTab } catch {
-                    Add-TabLog $script:pvLog ('No se pudo buscar la telemetría: {0}' -f $_.Exception.Message) 'ERROR'
-                    Write-Diag ('ERROR en la pestaña Privacidad: ' + $_.Exception.ToString())
-                }
+            # El escaneo va en segundo plano con su cartel (ver Update-PrivacyTab).
+            try { Update-PrivacyTab } catch {
+                Add-TabLog $script:pvLog ('No se pudo buscar la telemetría: {0}' -f $_.Exception.Message) 'ERROR'
+                Write-Diag ('ERROR en la pestaña Privacidad: ' + $_.Exception.ToString())
             }
         }
         return
@@ -15958,13 +16239,12 @@ function Invoke-TabActivated {
             $script:secSplit.SplitterDistance = 640
         } catch { }
         if (-not $script:secLoaded) {
-            Invoke-TabLoad $tabSeguridad 'Revisando la seguridad del equipo (antivirus, firewall, actualizaciones...)' {
-                try {
-                    Update-SecurityTab
-                } catch {
-                    Add-TabLog $script:secLog ('No se pudo revisar la seguridad: {0}' -f $_.Exception.Message) 'ERROR'
-                    Write-Diag ('ERROR en la pestaña Seguridad: ' + $_.Exception.ToString())
-                }
+            # La revisión va en segundo plano con su cartel (ver Update-SecurityChecks).
+            try {
+                Update-SecurityTab
+            } catch {
+                Add-TabLog $script:secLog ('No se pudo revisar la seguridad: {0}' -f $_.Exception.Message) 'ERROR'
+                Write-Diag ('ERROR en la pestaña Seguridad: ' + $_.Exception.ToString())
             }
         }
     }
