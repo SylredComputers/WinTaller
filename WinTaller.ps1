@@ -15770,6 +15770,53 @@ Set-SubTabOrder $script:subOptim      @($tabOptimize, $tabEquipo)
 Set-SubTabOrder $script:subProgramas  @($tabPrograms, $tabUninstall)
 Set-SubTabOrder $script:subProteccion @($tabSeguridad, $tabAntivirus, $tabPuertos, $tabPrivacidad, $tabCopias)
 
+# Cartel de carga: mientras una subpestaña lee sus datos la primera vez, la
+# ventana no puede repintarse. Se tapa la subpestaña con un aviso de lo que se
+# está haciendo, se pinta antes de empezar y se anota cuánto ha tardado.
+function New-LoadingOverlay {
+    param([string]$Message)
+    $panel = New-Object System.Windows.Forms.Panel
+    $panel.Dock = 'Fill'
+    $panel.BackColor = [System.Drawing.Color]::FromArgb(245, 245, 247)
+    $texto = New-Object System.Windows.Forms.Label
+    $texto.Dock = 'Fill'
+    $texto.TextAlign = 'MiddleCenter'
+    $texto.UseMnemonic = $false
+    $texto.Font = New-Object System.Drawing.Font('Segoe UI', 13)
+    $texto.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
+    $texto.Text = ('{0}{1}{1}Puede tardar unos segundos. La ventana responderá al terminar.' -f $Message, [Environment]::NewLine)
+    $panel.Controls.Add($texto)
+    return $panel
+}
+
+function Invoke-TabLoad {
+    param($Page, [string]$Message, [scriptblock]$Action)
+    $cronometro = [System.Diagnostics.Stopwatch]::StartNew()
+    $cartel = $null
+    $script:form.UseWaitCursor = $true
+    $script:statusLabel.Text = $Message
+    try {
+        $cartel = New-LoadingOverlay $Message
+        $Page.Controls.Add($cartel)
+        $cartel.BringToFront()
+        # Refresh pinta en el momento sin procesar clics pendientes (DoEvents sí lo haría).
+        $cartel.Refresh()
+        if ($script:statusLabel.Owner) { $script:statusLabel.Owner.Refresh() }
+    } catch { }
+    try {
+        & $Action
+    } finally {
+        if ($cartel) {
+            try { $Page.Controls.Remove($cartel) } catch { }
+            try { $cartel.Dispose() } catch { }
+        }
+        $script:form.UseWaitCursor = $false
+        $script:statusLabel.Text = 'Listo'
+        $cronometro.Stop()
+        Write-Diag ('Subpestaña "{0}" cargada en {1:N2} s.' -f $Page.Text, $cronometro.Elapsed.TotalSeconds)
+    }
+}
+
 # Acciones al mostrar cada subpestaña (carga perezosa y tamaño de los paneles)
 function Invoke-TabActivated {
     param($Page)
@@ -15798,7 +15845,7 @@ function Invoke-TabActivated {
             $script:uninstSplit.SplitterDistance = 700
         } catch { }
         if (-not $script:uninstLoaded) {
-            Update-UninstallList -Reload
+            Invoke-TabLoad $tabUninstall 'Leyendo los programas instalados...' { Update-UninstallList -Reload }
         }
         return
     }
@@ -15810,17 +15857,13 @@ function Invoke-TabActivated {
             $script:eqSplit.SplitterDistance = 650
         } catch { }
         if ($script:equipoDetected) { return }
-        $script:form.UseWaitCursor = $true
-        $script:statusLabel.Text = 'Detectando el equipo...'
-        [System.Windows.Forms.Application]::DoEvents()
-        try {
-            Update-EquipoTab
-        } catch {
-            Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
-            Write-Diag ('ERROR detectando el equipo: ' + $_.Exception.ToString())
-        } finally {
-            $script:form.UseWaitCursor = $false
-            $script:statusLabel.Text = 'Listo'
+        Invoke-TabLoad $tabEquipo 'Detectando el hardware y la configuración del equipo...' {
+            try {
+                Update-EquipoTab
+            } catch {
+                Add-TabLog $script:eqLog ('No se pudo detectar el equipo: {0}' -f $_.Exception.Message) 'ERROR'
+                Write-Diag ('ERROR detectando el equipo: ' + $_.Exception.ToString())
+            }
         }
         return
     }
@@ -15840,7 +15883,11 @@ function Invoke-TabActivated {
             $script:drvSplit.Panel2MinSize = 380
             $script:drvSplit.SplitterDistance = 510
         } catch { }
-        Update-DriverTab
+        if ($script:drvLoaded) {
+            Update-DriverTab
+        } else {
+            Invoke-TabLoad $tabDrivers 'Analizando los componentes del equipo y sus drivers...' { Update-DriverTab }
+        }
         return
     }
 
@@ -15862,9 +15909,11 @@ function Invoke-TabActivated {
             $script:ptSplit.SplitterDistance = 700
         } catch { }
         if (-not $script:ptLoaded) {
-            try { Update-PortsTab } catch {
-                Add-TabLog $script:ptLog ('No se pudieron leer los puertos: {0}' -f $_.Exception.Message) 'ERROR'
-                Write-Diag ('ERROR en la pestaña Puertos: ' + $_.Exception.ToString())
+            Invoke-TabLoad $tabPuertos 'Buscando los puertos abiertos y los programas que los usan...' {
+                try { Update-PortsTab } catch {
+                    Add-TabLog $script:ptLog ('No se pudieron leer los puertos: {0}' -f $_.Exception.Message) 'ERROR'
+                    Write-Diag ('ERROR en la pestaña Puertos: ' + $_.Exception.ToString())
+                }
             }
         }
         return
@@ -15877,9 +15926,11 @@ function Invoke-TabActivated {
             $script:pvSplit.SplitterDistance = 680
         } catch { }
         if (-not $script:pvLoaded) {
-            try { Update-PrivacyTab } catch {
-                Add-TabLog $script:pvLog ('No se pudo buscar la telemetría: {0}' -f $_.Exception.Message) 'ERROR'
-                Write-Diag ('ERROR en la pestaña Privacidad: ' + $_.Exception.ToString())
+            Invoke-TabLoad $tabPrivacidad 'Buscando la telemetría activa de Windows y de los programas...' {
+                try { Update-PrivacyTab } catch {
+                    Add-TabLog $script:pvLog ('No se pudo buscar la telemetría: {0}' -f $_.Exception.Message) 'ERROR'
+                    Write-Diag ('ERROR en la pestaña Privacidad: ' + $_.Exception.ToString())
+                }
             }
         }
         return
@@ -15907,11 +15958,13 @@ function Invoke-TabActivated {
             $script:secSplit.SplitterDistance = 640
         } catch { }
         if (-not $script:secLoaded) {
-            try {
-                Update-SecurityTab
-            } catch {
-                Add-TabLog $script:secLog ('No se pudo revisar la seguridad: {0}' -f $_.Exception.Message) 'ERROR'
-                Write-Diag ('ERROR en la pestaña Seguridad: ' + $_.Exception.ToString())
+            Invoke-TabLoad $tabSeguridad 'Revisando la seguridad del equipo (antivirus, firewall, actualizaciones...)' {
+                try {
+                    Update-SecurityTab
+                } catch {
+                    Add-TabLog $script:secLog ('No se pudo revisar la seguridad: {0}' -f $_.Exception.Message) 'ERROR'
+                    Write-Diag ('ERROR en la pestaña Seguridad: ' + $_.Exception.ToString())
+                }
             }
         }
     }
@@ -15923,9 +15976,11 @@ function Invoke-TabActivated {
             $script:iniSplit.SplitterDistance = 700
         } catch { }
         if (-not $script:iniLoaded) {
-            try { Update-StartupTab } catch {
-                Add-TabLog $script:iniLog ('No se pudo leer el inicio: {0}' -f $_.Exception.Message) 'ERROR'
-                Write-Diag ('ERROR en la pestaña Inicio: ' + $_.Exception.ToString())
+            Invoke-TabLoad $tabInicio 'Leyendo los programas que arrancan con Windows y comprobando sus firmas...' {
+                try { Update-StartupTab } catch {
+                    Add-TabLog $script:iniLog ('No se pudo leer el inicio: {0}' -f $_.Exception.Message) 'ERROR'
+                    Write-Diag ('ERROR en la pestaña Inicio: ' + $_.Exception.ToString())
+                }
             }
         }
     }
@@ -15964,6 +16019,13 @@ $script:form.add_Shown({
     [System.Windows.Forms.Application]::DoEvents()
     $script:form.UseWaitCursor = $true
     $cronometro = [System.Diagnostics.Stopwatch]::StartNew()
+    $cartelServicios = $null
+    try {
+        $cartelServicios = New-LoadingOverlay 'Cargando los servicios de Windows...'
+        $tabServices.Controls.Add($cartelServicios)
+        $cartelServicios.BringToFront()
+        $cartelServicios.Refresh()
+    } catch { }
     try {
         Update-ServiceGrid
         Update-SystemInfoLabel
@@ -15973,6 +16035,10 @@ $script:form.add_Shown({
             ("No se pudo cargar la lista de servicios:`n`n{0}`n`nDetalle en: {1}" -f $_.Exception.Message, $script:DiagFile),
             "$script:AppName - error", 'OK', 'Error')
     } finally {
+        if ($cartelServicios) {
+            try { $tabServices.Controls.Remove($cartelServicios) } catch { }
+            try { $cartelServicios.Dispose() } catch { }
+        }
         $script:form.UseWaitCursor = $false
         $cronometro.Stop()
         Write-Diag ('Carga de servicios completada en {0:N2} s.' -f $cronometro.Elapsed.TotalSeconds)
