@@ -97,6 +97,20 @@ $script:boldFont = $null
 # Funciones auxiliares
 # ---------------------------------------------------------------------------
 
+function Show-BusyBanner {
+    param([string]$Message)
+    if (-not $script:busyBanner) { return }
+    $script:busyBanner.Text = ('{0}   No cierres WinTaller hasta que termine.' -f $Message)
+    $script:busyBanner.Visible = $true
+    if ($script:statusLabel) { $script:statusLabel.Text = $Message }
+    # Se pinta ya: la acción trabaja en la propia ventana.
+    try { $script:busyBanner.Parent.Refresh() } catch { }
+}
+
+function Hide-BusyBanner {
+    if ($script:busyBanner -and $script:busyBanner.Visible) { $script:busyBanner.Visible = $false }
+}
+
 function Test-IsAdmin {
     try {
         $identity  = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -2062,7 +2076,7 @@ function Start-MsiAppInstall {
 
     $archivo = $null
     $script:statusLabel.Text = ('Descargando {0}...' -f $App.Name)
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Descargando e instalando el programa...'
     [System.Windows.Forms.Application]::DoEvents()
     try {
         if (-not ([string]$App.Url).StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -2084,7 +2098,7 @@ function Start-MsiAppInstall {
         Start-NextWinget
         return
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
     }
 
     if (-not (Test-Path -LiteralPath $archivo)) {
@@ -2643,7 +2657,7 @@ function Invoke-ServiceAction {
     $ok = 0
     $fail = @()
     $script:busy = $true
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Aplicando los cambios en los servicios seleccionados...'
     try {
         foreach ($name in $allowed) {
             $script:statusLabel.Text = "Procesando $name ..."
@@ -2666,7 +2680,7 @@ function Invoke-ServiceAction {
             }
         }
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:busy = $false
     }
 
@@ -3476,7 +3490,7 @@ function Revert-Optimization {
     $script:busy = $true
     $script:btnRun.Enabled = $false
     $script:btnRevert.Enabled = $false
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Revirtiendo la optimización...'
     $script:statusLabel.Text = 'Revirtiendo cambios...'
     [System.Windows.Forms.Application]::DoEvents()
 
@@ -3587,7 +3601,7 @@ function Revert-Optimization {
         $script:busy = $false
         $script:btnRun.Enabled = $true
         $script:btnRevert.Enabled = $true
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:statusLabel.Text = 'Listo'
     }
 }
@@ -3625,7 +3639,7 @@ function Invoke-Optimization {
     $script:btnOptCancel.Enabled = $true
     $script:btnRevert.Enabled = $false
     $script:busy = $true
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Ejecutando las tareas de optimización...'
     $freeBefore = Get-FreeSpaceGB
     $started    = Get-Date
     $executed   = 0
@@ -3675,7 +3689,7 @@ function Invoke-Optimization {
             [System.Windows.Forms.Application]::DoEvents()
         }
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:btnRun.Enabled = $true
         $script:btnOptCancel.Enabled = $false
         $script:btnRevert.Enabled = $true
@@ -4341,17 +4355,34 @@ $script:form.add_FormClosing({
 $rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
 $rootLayout.Dock = 'Fill'
 $rootLayout.ColumnCount = 1
-$rootLayout.RowCount = 2
+$rootLayout.RowCount = 3
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
 $script:form.Controls.Add($rootLayout)
+
+# Franja de aviso para las acciones que cambian el sistema: no tapa la pestaña,
+# así se sigue viendo en su registro lo que va haciendo.
+$script:busyBanner = New-Object System.Windows.Forms.Label
+$script:busyBanner.Dock = 'Fill'
+$script:busyBanner.AutoSize = $false
+$script:busyBanner.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$script:busyBanner.Height = $script:busyBanner.Font.Height + 14
+$script:busyBanner.TextAlign = 'MiddleLeft'
+$script:busyBanner.Padding = New-Object System.Windows.Forms.Padding(12, 0, 12, 0)
+$script:busyBanner.Margin = New-Object System.Windows.Forms.Padding(0)
+$script:busyBanner.BackColor = [System.Drawing.Color]::FromArgb(255, 236, 179)
+$script:busyBanner.ForeColor = [System.Drawing.Color]::FromArgb(90, 60, 0)
+$script:busyBanner.UseMnemonic = $false
+$script:busyBanner.Visible = $false
+$rootLayout.Controls.Add($script:busyBanner, 0, 0)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = 'Fill'
 $tabs.Padding = New-Object System.Drawing.Point(18, 6)
 $tabs.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
 $script:tabs = $tabs
-$rootLayout.Controls.Add($tabs, 0, 0)
+$rootLayout.Controls.Add($tabs, 0, 1)
 
 # Cuatro pestañas principales; cada una contiene sus subpestañas.
 #   Sistema       -> Servicios, Inicio, Drivers
@@ -4431,7 +4462,7 @@ $adminLabel.ForeColor = $adminColor
 $versionLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
 $versionLabel.Text = "v$script:AppVersion"
 [void]$statusStrip.Items.Add($versionLabel)
-$rootLayout.Controls.Add($statusStrip, 0, 1)
+$rootLayout.Controls.Add($statusStrip, 0, 2)
 
 # ---------------------------------------------------------------------------
 # Pestaña: Servicios
@@ -4920,11 +4951,32 @@ $script:chkRemovable.add_CheckedChanged({
     Apply-ServiceFilter
 })
 
+$script:svcRefreshing = $false
 $btnRefresh.add_Click({
+    if ($script:svcRefreshing -or $script:busy) { return }
+    $script:svcRefreshing = $true
     $script:statusLabel.Text = 'Actualizando lista de servicios...'
-    $script:form.UseWaitCursor = $true
-    try { Update-ServiceGrid } finally { $script:form.UseWaitCursor = $false }
-    $script:statusLabel.Text = 'Lista de servicios actualizada'
+    Show-TabBusy $tabServices 'Actualizando la lista de servicios...'
+    try {
+        Start-BackgroundCall -Name 'Actualizar servicios' -Functions @('Get-ServiceSnapshot') `
+            -Command '$lista = @(Get-ServiceSnapshot); [pscustomobject]@{ Services = $lista }' `
+            -OnComplete {
+                param($Result, $ErrorMessage)
+                $script:svcRefreshing = $false
+                Hide-TabBusy $tabServices
+                if ($Result) {
+                    Update-ServiceGrid -Snapshot @($Result.Services)
+                    $script:statusLabel.Text = 'Lista de servicios actualizada'
+                } else {
+                    $script:statusLabel.Text = 'No se pudo actualizar la lista de servicios'
+                    Write-Diag ('ERROR actualizando servicios: ' + $ErrorMessage)
+                }
+            }
+    } catch {
+        $script:svcRefreshing = $false
+        Hide-TabBusy $tabServices
+        $script:statusLabel.Text = 'No se pudo actualizar la lista de servicios'
+    }
 })
 
 $script:btnStop.add_Click({ Invoke-ServiceAction -Action 'Stop' })
@@ -5642,7 +5694,7 @@ function Update-UninstallList {
 
     if ($Reload -or -not $script:uninstLoaded) {
         $script:statusLabel.Text = 'Leyendo los programas instalados...'
-        $script:form.UseWaitCursor = $true
+        $script:form.UseWaitCursor = $true; Show-BusyBanner 'Leyendo los programas instalados...'
         [System.Windows.Forms.Application]::DoEvents()
         try {
             $incluirTienda = $false
@@ -5653,7 +5705,7 @@ function Update-UninstallList {
             $script:uninstApps = @()
             Add-TabLog $script:uninstLog ('No se pudo leer la lista de programas: {0}' -f $_.Exception.Message) 'ERROR'
         } finally {
-            $script:form.UseWaitCursor = $false
+            $script:form.UseWaitCursor = $false; Hide-BusyBanner
         }
     }
 
@@ -5941,11 +5993,11 @@ function Start-UninstallQueue {
     $script:statusLabel.Text = 'Creando punto de restauración...'
     $rp = $null
     try {
-        $script:form.UseWaitCursor = $true
+        $script:form.UseWaitCursor = $true; Show-BusyBanner 'Preparando la desinstalación...'
         [System.Windows.Forms.Application]::DoEvents()
         $rp = New-WinTallerRestorePoint -Description 'WinTaller: antes de desinstalar programas' -Type 'APPLICATION_UNINSTALL'
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:statusLabel.Text = 'Listo'
     }
     if ($rp) { foreach ($m in $rp.Messages) { Add-TabLog $script:uninstLog $m.Text $m.Level } }
@@ -6087,7 +6139,25 @@ function Get-InstalledFootprint {
             if ($f) { $fabricantes[$f] = $true }
         }
     }
-    return [pscustomobject]@{ Folders = @($carpetas.ToArray() | Select-Object -Unique); Names = $nombres; Publishers = $fabricantes }
+    # Aplicaciones de la Tienda o MSIX (no aparecen en las claves Uninstall).
+    try {
+        foreach ($paquete in @(Get-AppxPackage -ErrorAction Stop)) {
+            foreach ($parte in ([string]$paquete.Name -split '\.')) {
+                $n = Get-NormalizedAppName $parte
+                if ($n -and $n.Length -ge 4) { $nombres[$n] = $true }
+            }
+        }
+    } catch { }
+    # Palabras de cada programa y fabricante: "claude-3p" es de "Claude", "Code"
+    # es de "Microsoft Visual Studio Code" y "Android\Sdk" de "Android Studio".
+    # Solo sirve para NO proponer carpetas: nunca hace que se propongan más.
+    $palabras = @{}
+    foreach ($n in (@($nombres.Keys) + @($fabricantes.Keys))) {
+        foreach ($w in (([string]$n) -split '[\s\-_\.]+')) {
+            if ($w -and $w.Length -ge 4 -and $w -notmatch '^\d+$') { $palabras[$w] = $true }
+        }
+    }
+    return [pscustomobject]@{ Folders = @($carpetas.ToArray() | Select-Object -Unique); Names = $nombres; Publishers = $fabricantes; Words = $palabras }
 }
 
 function Test-PathUsedByInstalled {
@@ -6639,6 +6709,12 @@ function Test-EmptyFolderOwnerInstalled {
     if ($nn -and ($Footprint.Names.ContainsKey($nn) -or $Footprint.Publishers.ContainsKey($nn))) { return $true }
     $np = Get-NormalizedPublisher $Dir.Name
     if ($np -and $Footprint.Publishers.ContainsKey($np)) { return $true }
+    # Primera palabra del nombre de la carpeta (Claude-3p, Claude-Data -> claude).
+    $primera = (($n -split '[\s\-_\.]+') | Where-Object { $_ } | Select-Object -First 1)
+    if ($primera -and $primera.Length -ge 4 -and $primera -notmatch '^\d+$') {
+        if ($Footprint.Names.ContainsKey($primera) -or $Footprint.Publishers.ContainsKey($primera)) { return $true }
+        if ($Footprint.Words -and $Footprint.Words.ContainsKey($primera)) { return $true }
+    }
     foreach ($f in $Footprint.Folders) {
         if ((Split-Path -Leaf $f) -ieq $Dir.Name) { return $true }
     }
@@ -8076,7 +8152,7 @@ function Invoke-EquipoUndo {
         if ($respuesta -ne 'Yes') { return }
     }
     $script:busy = $true
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Deshaciendo los ajustes del equipo...'
     try {
         Add-TabLog $script:eqLog ('Deshacer: {0}' -f $accion.Name) 'STEP'
         & $accion.Undo
@@ -8085,7 +8161,7 @@ function Invoke-EquipoUndo {
         Add-TabLog $script:eqLog ('Error al deshacer: {0}' -f $_.Exception.Message) 'ERROR'
         Write-Diag ('Rendimiento, deshacer "{0}": {1}' -f $accion.Name, $_.Exception.ToString())
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:busy = $false
     }
     Update-EquipoList
@@ -8145,7 +8221,7 @@ function Invoke-EquipoActions {
 
     $script:busy = $true
     $script:btnEqApply.Enabled = $false
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Aplicando los ajustes del equipo...'
     $okCount = 0
     $errCount = 0
     try {
@@ -8173,7 +8249,7 @@ function Invoke-EquipoActions {
         }
     } finally {
         $script:btnEqApply.Enabled = $true
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:busy = $false
     }
 
@@ -9974,7 +10050,7 @@ function Backup-DriverPackages {
 
     $destino = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ('WinTaller\Drivers-{0}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     Add-TabLog $script:drvLog ('Guardando copia de los drivers en {0} ...' -f $destino) 'STEP'
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Guardando una copia de los drivers...'
     $script:statusLabel.Text = 'Copiando drivers...'
     [System.Windows.Forms.Application]::DoEvents()
     try {
@@ -9998,7 +10074,7 @@ function Backup-DriverPackages {
             ('No se pudo guardar la copia de los drivers.' + "`n`n" + $_.Exception.Message),
             "$script:AppName - copia de drivers", 'OK', 'Warning')
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:statusLabel.Text = 'Listo'
     }
 }
@@ -10018,7 +10094,7 @@ function Install-DriverFromInf {
 
     $archivo = $dialogo.FileName
     Add-TabLog $script:drvLog ('Instalando el driver {0} ...' -f $archivo) 'STEP'
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Instalando el driver...'
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $salida = & "$env:SystemRoot\System32\pnputil.exe" /add-driver $archivo /install 2>&1 | Out-String
@@ -10039,7 +10115,7 @@ function Install-DriverFromInf {
                 "$script:AppName - drivers", 'OK', 'Warning')
         }
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:statusLabel.Text = 'Listo'
     }
 }
@@ -12695,7 +12771,7 @@ function Remove-SecurityActiveThreats {
         ("Defender aplicará la acción recomendada (cuarentena o eliminación) a estas amenazas:`n`n{0}`n`nLos archivos en cuarentena se pueden restaurar desde Seguridad de Windows si fueran un falso positivo.`n`n¿Continuar?" -f $lista),
         "$script:AppName - eliminar amenazas", 'YesNo', 'Warning')
     if ($r -ne 'Yes') { return }
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Defender está eliminando las amenazas activas...'
     [System.Windows.Forms.Application]::DoEvents()
     try {
         Remove-MpThreat -ErrorAction Stop
@@ -12703,7 +12779,7 @@ function Remove-SecurityActiveThreats {
     } catch {
         Add-TabLog $script:secLog ('No se pudieron eliminar las amenazas: {0}' -f $_.Exception.Message) 'ERROR'
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
     }
     Update-SecurityThreats
 }
@@ -13103,6 +13179,7 @@ $script:avActionQueue  = New-Object System.Collections.Generic.List[object]
 $script:avDlJob        = $null
 $script:avDlShared     = $null
 $script:avInstallProc  = $null
+$script:avInstallWait  = $null
 $script:avInstallFile  = $null
 $script:avUpdateUrl    = ''
 
@@ -13240,7 +13317,7 @@ function Update-AvButtons {
     $script:btnAvManage.Enabled = [bool]$exe
     $script:btnAvQuarantine.Enabled = $enMarcha -and ($script:avThreatList.SelectedItems.Count -eq 1)
 
-    $ocupado = [bool]($script:avDlJob -or $script:avInstallProc)
+    $ocupado = [bool]($script:avDlJob -or $script:avInstallProc -or $script:avInstallWait)
     $script:btnAvInstall.Enabled = -not $ocupado
     $script:btnAvCancelDownload.Visible = [bool]$script:avDlJob
     $svc = $script:avService
@@ -13812,7 +13889,7 @@ function Start-AvService {
 # --- Descarga e instalación ---------------------------------------------------
 
 function Start-AvInstall {
-    if ($script:avDlJob -or $script:avInstallProc) { return }
+    if ($script:avDlJob -or $script:avInstallProc -or $script:avInstallWait) { return }
     $r = [System.Windows.Forms.MessageBox]::Show(
         ("Se descargará la última versión de Sylred Antivirus desde su página oficial en GitHub y se comprobará su SHA-256.`n`n" +
          "  •  Necesita unos 2 GB de memoria RAM.`n" +
@@ -13822,7 +13899,10 @@ function Start-AvInstall {
     if ($r -ne 'Yes') { return }
 
     $dir = $null
-    try { $dir = Get-WorkDir } catch {
+    try {
+        $dir = Get-WorkDir
+        if ($script:IsAdmin) { $dir = New-AvInstallerFolder $dir }
+    } catch {
         Add-TabLog $script:avLog ('No se puede descargar: {0}' -f $_.Exception.Message) 'ERROR'
         return
     }
@@ -13905,6 +13985,31 @@ function Step-AvDownload {
         return
     }
 
+    # Instalador abierto con la cuenta del usuario: se busca su proceso por nombre.
+    if ($script:avInstallWait -and -not $script:avInstallProc) {
+        $espera = $script:avInstallWait
+        $hallado = $null
+        try {
+            $hallado = Get-Process -Name $espera.Name -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -and $_.Path -ieq $espera.File } | Select-Object -First 1
+        } catch { }
+        if ($hallado) {
+            try { [void]$hallado.Handle } catch { }
+            $script:avInstallProc = $hallado
+            $script:avInstallWait = $null
+        } elseif (((Get-Date) - $espera.Since).TotalSeconds -gt 90) {
+            $script:avInstallWait = $null
+            Remove-AvInstallerFile
+            Add-TabLog $script:avLog 'El instalador no llegó a abrirse (puede que se cancelara el aviso de permisos). Se ha borrado la descarga.' 'WARN'
+            $script:avCardMissing.Status.Text = ''
+            $script:avDlTimer.Stop()
+            Update-AvButtons
+            return
+        } else {
+            return
+        }
+    }
+
     $proc = $script:avInstallProc
     if ($proc) {
         $terminado = $false
@@ -13929,10 +14034,36 @@ function Step-AvDownload {
     $script:avDlTimer.Stop()
 }
 
+# SID del usuario que tiene abierta la sesión de Windows (dueño del Explorador).
+function Get-SessionUserSid {
+    $cuenta = ''
+    try { if ($script:SessionUser -and $script:SessionUser.Session) { $cuenta = [string]$script:SessionUser.Session } } catch { }
+    if (-not $cuenta) { try { $cuenta = [string](Get-SessionUserInfo).Session } catch { } }
+    if (-not $cuenta) { return $null }
+    try { return (New-Object System.Security.Principal.NTAccount($cuenta)).Translate([System.Security.Principal.SecurityIdentifier]) } catch { return $null }
+}
+
+# Subcarpeta para el instalador de Sylred dentro de la carpeta protegida: el
+# usuario de la sesión solo puede leerla y ejecutar (no modificar), así el
+# instalador verificado se abre con su cuenta normal y Sylred, al terminar, se
+# abre sin elevar (runasoriginaluser de su instalador).
+function New-AvInstallerFolder {
+    param([string]$Base)
+    $ruta = Join-Path $Base ('sylred_{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 12)))
+    $acl = New-ProtectedDirectorySecurity
+    $sid = Get-SessionUserSid
+    if ($sid) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    [void][System.IO.Directory]::CreateDirectory($ruta, $acl)
+    return $ruta
+}
+
 # Instaladores que quedaron de otra sesión (por ejemplo, si se cerró WinTaller
 # con el instalador abierto). Solo los descargados por WinTaller.
 function Remove-AvLeftoverInstallers {
-    if ($script:avDlJob -or $script:avInstallProc) { return }
+    if ($script:avDlJob -or $script:avInstallProc -or $script:avInstallWait) { return }
     try {
         $dir = Get-WorkDir
         foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'wintaller_*_SylredAntivirus-*-x64-setup.exe' -ErrorAction SilentlyContinue)) {
@@ -13941,12 +14072,24 @@ function Remove-AvLeftoverInstallers {
                 Write-Diag ('Instalador de Sylred sobrante borrado: ' + $f.FullName)
             } catch { }
         }
+        foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Filter 'sylred_*' -ErrorAction SilentlyContinue)) {
+            try {
+                Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+                Write-Diag ('Carpeta de instalador de Sylred sobrante borrada: ' + $d.FullName)
+            } catch { }
+        }
     } catch { }
 }
 
 function Remove-AvInstallerFile {
     if ($script:avInstallFile) {
-        Remove-Item -LiteralPath $script:avInstallFile.File -Force -ErrorAction SilentlyContinue
+        $archivo = [string]$script:avInstallFile.File
+        Remove-Item -LiteralPath $archivo -Force -ErrorAction SilentlyContinue
+        # Si estaba en su subcarpeta propia (sylred_*), se borra también.
+        $carpeta = Split-Path -Parent $archivo
+        if ((Split-Path -Leaf $carpeta) -like 'sylred_*') {
+            Remove-Item -LiteralPath $carpeta -Recurse -Force -ErrorAction SilentlyContinue
+        }
         $script:avInstallFile = $null
     }
 }
@@ -13971,7 +14114,20 @@ function Start-AvInstaller {
     try {
         $actual = Get-Item -LiteralPath $Download.File -ErrorAction Stop
         if ($actual.Length -ne $Download.Size -or $actual.LastWriteTimeUtc -ne $Download.Written) { throw 'el archivo ha cambiado después de comprobarlo' }
-        $script:avInstallProc = Start-Process -FilePath $Download.File -Verb RunAs -PassThru -ErrorAction Stop
+        if ($script:IsAdmin -and ((Split-Path -Leaf (Split-Path -Parent $Download.File)) -like 'sylred_*')) {
+            # Con la cuenta normal del usuario: el instalador pide la UAC él mismo
+            # y al terminar abre Sylred sin elevar. Se localiza su proceso por nombre.
+            Open-AsDesktopUser $Download.File
+            $script:avInstallWait = [pscustomobject]@{
+                File = [string]$Download.File
+                Name = [System.IO.Path]::GetFileNameWithoutExtension([string]$Download.File)
+                Since = Get-Date
+            }
+        } else {
+            # Sin administrador WinTaller ya corre con la cuenta normal: sin -Verb RunAs,
+            # el instalador se eleva por su cuenta.
+            $script:avInstallProc = Start-Process -FilePath $Download.File -PassThru -ErrorAction Stop
+        }
         Add-TabLog $script:avLog 'Instalador de Sylred Antivirus abierto. Sigue sus pasos.' 'STEP'
         $script:avCardMissing.Status.Text = 'Instalador abierto: sigue sus pasos. Esta pestaña se actualizará al terminar.'
         $script:avDlTimer.Start()
@@ -14211,7 +14367,7 @@ function Get-StartupSignatureText {
 
 function Update-StartupTab {
     $script:iniLoaded = $true
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Leyendo los programas que arrancan con Windows...'
     $script:statusLabel.Text = 'Leyendo los programas de inicio...'
     [System.Windows.Forms.Application]::DoEvents()
     $entradas = @()
@@ -14220,7 +14376,7 @@ function Update-StartupTab {
     } catch {
         Add-TabLog $script:iniLog ('No se pudo leer la lista de inicio: {0}' -f $_.Exception.Message) 'ERROR'
     } finally {
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:statusLabel.Text = 'Listo'
     }
 
@@ -16001,7 +16157,7 @@ function Invoke-PrivacyAction {
     $script:busy = $true
     $script:btnPvOff.Enabled = $false
     $script:btnPvOn.Enabled = $false
-    $script:form.UseWaitCursor = $true
+    $script:form.UseWaitCursor = $true; Show-BusyBanner 'Aplicando los cambios de privacidad...'
     $okCount = 0
     $errCount = 0
     try {
@@ -16040,7 +16196,7 @@ function Invoke-PrivacyAction {
     } finally {
         $script:btnPvOff.Enabled = $true
         $script:btnPvOn.Enabled = $true
-        $script:form.UseWaitCursor = $false
+        $script:form.UseWaitCursor = $false; Hide-BusyBanner
         $script:busy = $false
     }
     Add-TabLog $script:pvLog ('=== Fin: {0} correctos, {1} con error ===' -f $okCount, $errCount) 'STEP'
