@@ -2455,8 +2455,9 @@ function Get-HardwareSummary {
 
 
 function Update-ServiceGrid {
+    param($Snapshot)
     if (-not $script:serviceTable) { return }
-    $snapshot = @(Get-ServiceSnapshot)
+    if ($null -eq $Snapshot) { $snapshot = @(Get-ServiceSnapshot) } else { $snapshot = @($Snapshot) }
     $script:grid.SuspendLayout()
     try {
         $script:serviceTable.Rows.Clear()
@@ -2534,6 +2535,25 @@ function Set-VisibleSelection {
     param([bool]$Value)
     foreach ($row in $script:grid.Rows) {
         if (-not $row.IsNewRow) { $row.Cells['Sel'].Value = $Value }
+    }
+}
+
+function Complete-ServiceLoad {
+    param($Result, [string]$ErrorMessage)
+    Hide-TabBusy $tabServices
+    try {
+        if (-not $Result) { throw $ErrorMessage }
+        Update-ServiceGrid -Snapshot @($Result.Services)
+    } catch {
+        Write-Diag ('ERROR cargando servicios: ' + $_.Exception.ToString())
+        [void][System.Windows.Forms.MessageBox]::Show(
+            ("No se pudo cargar la lista de servicios:`n`n{0}`n`nDetalle en: {1}" -f $_.Exception.Message, $script:DiagFile),
+            "$script:AppName - error", 'OK', 'Error')
+    } finally {
+        if ($script:svcLoadWatch) {
+            $script:svcLoadWatch.Stop()
+            Write-Diag ('Carga de servicios completada en {0:N2} s.' -f $script:svcLoadWatch.Elapsed.TotalSeconds)
+        }
     }
 }
 
@@ -6286,28 +6306,55 @@ function Invoke-UninstallLeftoverScan {
 
     Add-TabLog $script:uninstLog 'Buscando restos de los programas desinstalados...' 'STEP'
     $script:statusLabel.Text = 'Buscando restos...'
-    $encontrados = New-Object System.Collections.ArrayList
+    Show-TabBusy $tabUninstall 'Buscando restos de los programas desinstalados (carpetas, accesos directos y registro)...'
     try {
-        $script:form.UseWaitCursor = $true
-        [System.Windows.Forms.Application]::DoEvents()
-        $huella = Get-InstalledFootprint
-        foreach ($app in $apps) {
-            [System.Windows.Forms.Application]::DoEvents()
-            if (Test-AppStillRegistered $app) {
-                Add-TabLog $script:uninstLog ('{0}: sigue registrado como instalado; no se buscan restos.' -f $app.Name) 'WARN'
-                continue
-            }
-            try {
-                $r = @(Find-UninstallLeftovers -App $app -Footprint $huella)
-                Add-TabLog $script:uninstLog ('{0}: {1} restos encontrados.' -f $app.Name, $r.Count) 'INFO'
-                foreach ($x in $r) { [void]$encontrados.Add($x) }
-            } catch {
-                Add-TabLog $script:uninstLog ('{0}: error al buscar restos ({1}).' -f $app.Name, $_.Exception.Message) 'WARN'
-            }
+        Start-BackgroundCall -Name 'Restos de desinstalación' `
+            -Functions @('Get-InstalledFootprint', 'Test-AppStillRegistered', 'Find-UninstallLeftovers') `
+            -Variables @{ leftoverApps = $apps } `
+            -Command $script:LeftoverScanCommand `
+            -OnComplete { param($Result, $ErrorMessage) Complete-UninstallLeftoverScan $Result $ErrorMessage }
+    } catch {
+        Complete-UninstallLeftoverScan $null $_.Exception.Message
+    }
+}
+
+$script:LeftoverScanCommand = @'
+$huella = Get-InstalledFootprint
+$resultados = foreach ($app in @($leftoverApps)) {
+    if (Test-AppStillRegistered $app) {
+        [pscustomobject]@{ App = $app; Still = $true; Items = @(); Error = '' }
+        continue
+    }
+    try {
+        $r = @(Find-UninstallLeftovers -App $app -Footprint $huella)
+        [pscustomobject]@{ App = $app; Still = $false; Items = $r; Error = '' }
+    } catch {
+        [pscustomobject]@{ App = $app; Still = $false; Items = @(); Error = [string]$_.Exception.Message }
+    }
+}
+[pscustomobject]@{ Results = @($resultados) }
+'@
+
+function Complete-UninstallLeftoverScan {
+    param($Result, [string]$ErrorMessage)
+    Hide-TabBusy $tabUninstall
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result) {
+        Add-TabLog $script:uninstLog ('Error al buscar restos: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('Restos de desinstalación: ' + $ErrorMessage)
+        return
+    }
+    $encontrados = New-Object System.Collections.ArrayList
+    foreach ($res in @($Result.Results)) {
+        if ($res.Still) {
+            Add-TabLog $script:uninstLog ('{0}: sigue registrado como instalado; no se buscan restos.' -f $res.App.Name) 'WARN'
+        } elseif ($res.Error) {
+            Add-TabLog $script:uninstLog ('{0}: error al buscar restos ({1}).' -f $res.App.Name, $res.Error) 'WARN'
+        } else {
+            $r = @($res.Items)
+            Add-TabLog $script:uninstLog ('{0}: {1} restos encontrados.' -f $res.App.Name, $r.Count) 'INFO'
+            foreach ($x in $r) { [void]$encontrados.Add($x) }
         }
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:statusLabel.Text = 'Listo'
     }
     if ($encontrados.Count -eq 0) {
         Add-TabLog $script:uninstLog 'No se han encontrado restos.' 'OK'
@@ -6566,7 +6613,10 @@ $script:EmptyFolderSkipNames = @(
     'dotnet', 'uninstall information', 'ssh', 'usoshared', 'usoprivate', 'softwaredistribution',
     'crashdumps', 'connecteddevicesplatform', 'comms', 'd3dscache', 'application data', 'desktop',
     'documents', 'start menu', 'templates', 'favorites', 'programs', 'regid.1991-06.com.microsoft',
-    'packagemanagement', 'nuget', 'assembly', 'installer', 'cache', 'caches'
+    'packagemanagement', 'nuget', 'assembly', 'installer', 'cache', 'caches',
+    # Componentes de Windows en AppData: VirtualStore (virtualización de UAC),
+    # PeerDistRepub/PeerDistPub (BranchCache) y otros que Windows crea por usuario.
+    'virtualstore', 'peerdistrepub', 'peerdistpub', 'history', 'inetcache', 'inetcookies', 'gameexplorer'
 )
 
 function Test-EmptyFolderSkipName {
@@ -6684,22 +6734,32 @@ function Find-EmptyFolders {
 
 function Invoke-EmptyFolderScan {
     if (-not (Assert-Admin)) { return }
+    if ($script:emptyScanBusy) { return }
+    $script:emptyScanBusy = $true
     Write-Log 'Buscando carpetas vacías en Program Files, ProgramData y AppData...' 'STEP'
     $script:statusLabel.Text = 'Buscando carpetas vacías...'
-    $encontradas = @()
+    Show-TabBusy $tabOptimize 'Buscando carpetas vacías en Program Files, ProgramData y AppData...'
     try {
-        $script:form.UseWaitCursor = $true
-        [System.Windows.Forms.Application]::DoEvents()
-        $huella = Get-InstalledFootprint
-        $encontradas = @(Find-EmptyFolders -Footprint $huella)
+        Start-BackgroundCall -Name 'Carpetas vacías' -Functions @('Get-InstalledFootprint', 'Find-EmptyFolders') `
+            -Command '$huella = Get-InstalledFootprint; $halladas = @(Find-EmptyFolders -Footprint $huella); [pscustomobject]@{ Folders = $halladas }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-EmptyFolderScan $Result $ErrorMessage }
     } catch {
-        Write-Log ('Error al buscar carpetas vacías: {0}' -f $_.Exception.Message) 'ERROR'
-        Write-Diag ('Carpetas vacías: ' + $_.Exception.ToString())
-        return
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:statusLabel.Text = 'Listo'
+        Complete-EmptyFolderScan $null $_.Exception.Message
     }
+}
+
+$script:emptyScanBusy = $false
+function Complete-EmptyFolderScan {
+    param($Result, [string]$ErrorMessage)
+    $script:emptyScanBusy = $false
+    Hide-TabBusy $tabOptimize
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result) {
+        Write-Log ('Error al buscar carpetas vacías: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('Carpetas vacías: ' + $ErrorMessage)
+        return
+    }
+    $encontradas = @($Result.Folders)
     if ($encontradas.Count -eq 0) {
         Write-Log 'No se han encontrado carpetas vacías que se puedan quitar con seguridad.' 'OK'
         [void][System.Windows.Forms.MessageBox]::Show('No se han encontrado carpetas vacías que se puedan quitar con seguridad.', $script:AppName, 'OK', 'Information')
@@ -7652,12 +7712,16 @@ $eqLayout = New-Object System.Windows.Forms.TableLayoutPanel
 $eqLayout.Dock = 'Fill'
 $eqLayout.ColumnCount = 1
 $eqLayout.RowCount = 2
-[void]$eqLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 62)))
+# La cabecera se ajusta a la altura real de la letra: con escalado de Windows
+# distinto del 100 % unas alturas fijas en píxeles cortaban la segunda línea.
+[void]$eqLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$eqLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 $tabEquipo.Controls.Add($eqLayout)
 
 $eqHeader = New-Object System.Windows.Forms.TableLayoutPanel
 $eqHeader.Dock = 'Fill'
+$eqHeader.AutoSize = $true
+$eqHeader.AutoSizeMode = 'GrowAndShrink'
 $eqHeader.ColumnCount = 2
 $eqHeader.RowCount = 1
 [void]$eqHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 80)))
@@ -7666,10 +7730,12 @@ $eqLayout.Controls.Add($eqHeader, 0, 0)
 
 $eqInfo = New-Object System.Windows.Forms.TableLayoutPanel
 $eqInfo.Dock = 'Fill'
+$eqInfo.AutoSize = $true
+$eqInfo.AutoSizeMode = 'GrowAndShrink'
 $eqInfo.ColumnCount = 1
 $eqInfo.RowCount = 2
-[void]$eqInfo.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
-[void]$eqInfo.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$eqInfo.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$eqInfo.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 $eqHeader.Controls.Add($eqInfo, 0, 0)
 
 $script:lblEquipoTipo = New-Object System.Windows.Forms.Label
@@ -7677,6 +7743,7 @@ $script:lblEquipoTipo.Dock = 'Fill'
 $script:lblEquipoTipo.TextAlign = 'MiddleLeft'
 $script:lblEquipoTipo.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
 $script:lblEquipoTipo.Text = 'Detectando el equipo...'
+$script:lblEquipoTipo.Height = $script:lblEquipoTipo.Font.Height + 8
 $eqInfo.Controls.Add($script:lblEquipoTipo, 0, 0)
 
 $script:lblEquipoDetalle = New-Object System.Windows.Forms.Label
@@ -7685,6 +7752,8 @@ $script:lblEquipoDetalle.TextAlign = 'MiddleLeft'
 $script:lblEquipoDetalle.AutoEllipsis = $true
 $script:lblEquipoDetalle.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
 $script:lblEquipoDetalle.Text = 'RAM, CPU, gráfica, disco y batería'
+$script:lblEquipoDetalle.Font = $script:uiFont
+$script:lblEquipoDetalle.Height = $script:lblEquipoDetalle.Font.Height + 8
 $eqInfo.Controls.Add($script:lblEquipoDetalle, 0, 1)
 
 $eqHeaderButtons = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -8173,12 +8242,31 @@ function Get-DiskHealthInfo {
     return $resultado
 }
 
+# Salud de los discos: la lectura va en segundo plano y Complete-DiskHealth la muestra.
+$script:eqDisksBusy = $false
 function Show-DiskHealth {
-    $script:form.UseWaitCursor = $true
-    [System.Windows.Forms.Application]::DoEvents()
+    if ($script:eqDisksBusy) { return }
+    $script:eqDisksBusy = $true
+    Add-TabLog $script:eqLog 'Salud de los discos' 'STEP'
+    $script:statusLabel.Text = 'Leyendo el estado de los discos...'
+    Show-TabBusy $tabEquipo 'Leyendo el estado de salud de los discos...'
     try {
-        Add-TabLog $script:eqLog 'Salud de los discos' 'STEP'
-        $discos = @(Get-DiskHealthInfo)
+        Start-BackgroundCall -Name 'Salud de los discos' -Functions @('Get-DiskHealthInfo') `
+            -Command '$discos = @(Get-DiskHealthInfo); $unidades = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq ''Fixed'' -and $_.Size -gt 0 } | Sort-Object DriveLetter); [pscustomobject]@{ Disks = $discos; Volumes = $unidades }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-DiskHealth $Result $ErrorMessage }
+    } catch {
+        Complete-DiskHealth $null $_.Exception.Message
+    }
+}
+
+function Complete-DiskHealth {
+    param($Result, [string]$ErrorMessage)
+    $script:eqDisksBusy = $false
+    Hide-TabBusy $tabEquipo
+    $script:statusLabel.Text = 'Listo'
+    try {
+        if (-not $Result) { throw $ErrorMessage }
+        $discos = @($Result.Disks)
         foreach ($d in $discos) {
             $partes = @(('{0} GB' -f $d.SizeGB), $d.Media, $d.Bus, ('salud: {0}' -f (Get-DiskHealthText $d.Health)))
             if ($d.Temperature) { $partes += ('{0} °C' -f $d.Temperature) }
@@ -8195,7 +8283,7 @@ function Show-DiskHealth {
             }
         }
         if ($discos.Count -eq 0) { Add-TabLog $script:eqLog 'No se ha encontrado ningún disco.' 'WARN' }
-        foreach ($v in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 0 } | Sort-Object DriveLetter)) {
+        foreach ($v in @($Result.Volumes)) {
             $libre = [math]::Round(($v.SizeRemaining / 1GB), 1)
             $pct = [math]::Round(($v.SizeRemaining / $v.Size) * 100, 0)
             $nivelV = 'INFO'
@@ -8204,8 +8292,6 @@ function Show-DiskHealth {
         }
     } catch {
         Add-TabLog $script:eqLog ('No se pudo leer el estado de los discos: {0}' -f $_.Exception.Message) 'ERROR'
-    } finally {
-        $script:form.UseWaitCursor = $false
     }
 }
 
@@ -8242,12 +8328,31 @@ function Get-CrashEvents {
     return @($eventos | Sort-Object Time -Descending)
 }
 
+# Historial de bloqueos: el registro de eventos se lee en segundo plano.
+$script:eqCrashBusy = $false
 function Show-CrashHistory {
-    $script:form.UseWaitCursor = $true
-    [System.Windows.Forms.Application]::DoEvents()
+    if ($script:eqCrashBusy) { return }
+    $script:eqCrashBusy = $true
+    Add-TabLog $script:eqLog 'Pantallazos azules y apagados inesperados (últimos 60 días)' 'STEP'
+    $script:statusLabel.Text = 'Leyendo el registro de eventos...'
+    Show-TabBusy $tabEquipo 'Buscando pantallazos azules y apagados inesperados en el registro de eventos...'
     try {
-        Add-TabLog $script:eqLog 'Pantallazos azules y apagados inesperados (últimos 60 días)' 'STEP'
-        $eventos = @(Get-CrashEvents -Days 60)
+        Start-BackgroundCall -Name 'Historial de bloqueos' -Functions @('Get-CrashEvents') `
+            -Command '$eventos = @(Get-CrashEvents -Days 60); [pscustomobject]@{ Events = $eventos }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-CrashHistory $Result $ErrorMessage }
+    } catch {
+        Complete-CrashHistory $null $_.Exception.Message
+    }
+}
+
+function Complete-CrashHistory {
+    param($Result, [string]$ErrorMessage)
+    $script:eqCrashBusy = $false
+    Hide-TabBusy $tabEquipo
+    $script:statusLabel.Text = 'Listo'
+    try {
+        if (-not $Result) { throw $ErrorMessage }
+        $eventos = @($Result.Events)
         if ($eventos.Count -eq 0) {
             Add-TabLog $script:eqLog 'No hay pantallazos azules ni apagados inesperados en los últimos 60 días.' 'OK'
         } else {
@@ -8267,8 +8372,6 @@ function Show-CrashHistory {
         }
     } catch {
         Add-TabLog $script:eqLog ('No se pudo leer el registro de eventos: {0}' -f $_.Exception.Message) 'ERROR'
-    } finally {
-        $script:form.UseWaitCursor = $false
     }
 }
 
@@ -8315,11 +8418,9 @@ function ConvertTo-HtmlText {
 }
 
 # Informe HTML del equipo, pensado para guardarlo o entregarlo al cliente.
-function New-EquipoReport {
-    $script:form.UseWaitCursor = $true
-    $script:statusLabel.Text = 'Creando el informe del equipo...'
-    [System.Windows.Forms.Application]::DoEvents()
-    try {
+# Genera el informe HTML del equipo y devuelve su ruta y recuento. No toca la
+# interfaz: se ejecuta en segundo plano (ver New-EquipoReport).
+function Build-EquipoReport {
         if (-not $script:hardware) { $script:hardware = Get-HardwareProfile }
         $cs = $null; $bios = $null; $os = $null; $cpu = $null
         try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop } catch { }
@@ -8439,16 +8540,42 @@ function New-EquipoReport {
         $nombreSeguro = ($nombreEquipo -replace '[^A-Za-z0-9_-]', '_')
         $archivo = Join-Path $carpeta ('Informe-{0}-{1:yyyyMMdd-HHmm}.html' -f $nombreSeguro, $fecha)
         [System.IO.File]::WriteAllText($archivo, $html.ToString(), (New-Object System.Text.UTF8Encoding($true)))
-        Add-TabLog $script:eqLog ('Informe del equipo creado: {0} ({1} correctos, {2} avisos, {3} problemas)' -f $archivo, $nOk, $nWarn, $nBad) 'OK'
-        if (-not $UiSmokeTest) { Open-AsDesktopUser $archivo }
-        return $archivo
+        return [pscustomobject]@{ File = $archivo; Ok = $nOk; Warn = $nWarn; Bad = $nBad }
+}
+
+$script:eqReporting = $false
+$script:eqLastReport = $null
+function New-EquipoReport {
+    if ($script:eqReporting) { return $null }
+    $script:eqReporting = $true
+    $script:eqLastReport = $null
+    $script:statusLabel.Text = 'Creando el informe del equipo...'
+    Show-TabBusy $tabEquipo 'Creando el informe del equipo (hardware, discos, seguridad, bloqueos...)'
+    try {
+        Start-BackgroundCall -Name 'Informe del equipo' -Functions @('Build-EquipoReport') `
+            -Command 'Build-EquipoReport' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-EquipoReport $Result $ErrorMessage }
     } catch {
-        Add-TabLog $script:eqLog ('No se pudo crear el informe: {0}' -f $_.Exception.Message) 'ERROR'
-        Write-Diag ('Informe del equipo: ' + $_.Exception.ToString())
-    } finally {
-        $script:form.UseWaitCursor = $false
-        $script:statusLabel.Text = 'Listo'
+        Complete-EquipoReport $null $_.Exception.Message
     }
+    # Solo tiene valor con -UiSmokeTest, donde el trabajo se hace en el momento.
+    return $script:eqLastReport
+}
+
+function Complete-EquipoReport {
+    param($Result, [string]$ErrorMessage)
+    $script:eqReporting = $false
+    Hide-TabBusy $tabEquipo
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result -or -not $Result.File) {
+        Add-TabLog $script:eqLog ('No se pudo crear el informe: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('Informe del equipo: ' + $ErrorMessage)
+        return
+    }
+    $archivo = [string]$Result.File
+    Add-TabLog $script:eqLog ('Informe del equipo creado: {0} ({1} correctos, {2} avisos, {3} problemas)' -f $archivo, $Result.Ok, $Result.Warn, $Result.Bad) 'OK'
+    $script:eqLastReport = $archivo
+    if (-not $UiSmokeTest) { Open-AsDesktopUser $archivo }
 }
 
 # ---------------------------------------------------------------------------
@@ -8899,6 +9026,25 @@ function Set-AllAppsChecked {
     Update-AppList
 }
 
+function Complete-WingetCheck {
+    param($Result, [string]$ErrorMessage)
+    if (-not $Result) {
+        Add-TabLog $script:prgLog ('No se pudo comprobar winget: {0}' -f $ErrorMessage) 'ERROR'
+        return
+    }
+    $script:wingetReady = [bool]$Result.Ready
+    $script:wingetPath = $null
+    if ($Result.Path) { $script:wingetPath = [string]$Result.Path }
+    $script:wingetVersion = [string]$Result.Version
+    Update-WingetLabel
+    if ($script:wingetReady) {
+        Add-TabLog $script:prgLog ('winget {0} disponible' -f $script:wingetVersion) 'OK'
+        if ($script:wingetPath) { Add-TabLog $script:prgLog ('Ruta: {0}' -f $script:wingetPath) }
+    } else {
+        Add-TabLog $script:prgLog 'winget no está disponible. Pulsa "Abrir Store" e instala "Instalador de aplicaciones" (App Installer).' 'WARN'
+    }
+}
+
 function Update-WingetLabel {
     if (-not $script:lblWinget) { return }
     if ($script:wingetReady) {
@@ -8910,47 +9056,71 @@ function Update-WingetLabel {
     }
 }
 
+# Comprueba qué programas del catálogo ya están instalados. La consulta a winget
+# y al registro va en segundo plano; Complete-InstalledApps actualiza la lista.
+$script:prgChecking = $false
+$script:InstalledAppsCommand = @'
+$ids = Get-WingetInstalledIds
+$msi = @{}
+foreach ($app in @($appCatalog)) {
+    if ($app.Kind -ne 'msi' -or $ids.ContainsKey($app.Id)) { continue }
+    try {
+        $clave = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                        Where-Object { $_.DisplayName -and $_.DisplayName -like ('*' + $app.Name + '*') } |
+                        Select-Object -First 1
+        if ($clave) { $msi[$app.Id] = $true }
+    } catch { }
+}
+[pscustomobject]@{ Ids = $ids; Msi = $msi }
+'@
+
 function Update-InstalledApps {
     if (-not (Test-Winget)) {
         Update-WingetLabel
         return
     }
     Update-WingetLabel
+    if ($script:prgChecking) { return }
+    $script:prgChecking = $true
     $script:statusLabel.Text = 'Comprobando programas instalados...'
-    $script:form.UseWaitCursor = $true
-    [System.Windows.Forms.Application]::DoEvents()
+    Show-TabBusy $tabPrograms 'Comprobando qué programas del catálogo ya están instalados...'
     try {
-        $ids = Get-WingetInstalledIds
-        $instalados = 0
-        foreach ($app in $script:appCatalog) {
-            $estado = ''
-            if ($script:appStateById.ContainsKey($app.Id)) { $estado = [string]$script:appStateById[$app.Id] }
-            $instalado = $ids.ContainsKey($app.Id)
-            if (-not $instalado -and $app.Kind -eq 'msi') {
-                try {
-                    $clave = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-                        Where-Object { $_.DisplayName -and $_.DisplayName -like ('*' + $app.Name + '*') } |
-                        Select-Object -First 1
-                    if ($clave) { $instalado = $true }
-                } catch { }
-            }
-            if ($instalado) {
-                $script:appStateById[$app.Id] = 'Instalado'
-                $script:appCheckedById[$app.Id] = $false
-                $instalados++
-            } elseif ($estado -eq 'Instalado') {
-                $script:appStateById[$app.Id] = ''
-            }
-        }
-        Update-AppList
-        Add-TabLog $script:prgLog ('Programas ya instalados detectados: {0} de {1}' -f $instalados, $script:appCatalog.Count) 'OK'
-        $script:statusLabel.Text = 'Listo'
+        Start-BackgroundCall -Name 'Programas instalados' -Functions @('Get-WingetInstalledIds') `
+            -Variables @{ appCatalog = $script:appCatalog } `
+            -Command $script:InstalledAppsCommand `
+            -OnComplete { param($Result, $ErrorMessage) Complete-InstalledApps $Result $ErrorMessage }
     } catch {
-        Add-TabLog $script:prgLog ('No se pudo comprobar lo instalado: {0}' -f $_.Exception.Message) 'WARN'
-        $script:statusLabel.Text = 'Listo'
-    } finally {
-        $script:form.UseWaitCursor = $false
+        Complete-InstalledApps $null $_.Exception.Message
     }
+}
+
+function Complete-InstalledApps {
+    param($Result, [string]$ErrorMessage)
+    $script:prgChecking = $false
+    Hide-TabBusy $tabPrograms
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result -or -not ($Result.Ids -is [hashtable])) {
+        if (-not $ErrorMessage) { $ErrorMessage = 'winget no ha devuelto la lista' }
+        Add-TabLog $script:prgLog ('No se pudo comprobar lo instalado: {0}' -f $ErrorMessage) 'WARN'
+        return
+    }
+    $ids = $Result.Ids
+    $msi = $Result.Msi
+    $instalados = 0
+    foreach ($app in $script:appCatalog) {
+        $estado = ''
+        if ($script:appStateById.ContainsKey($app.Id)) { $estado = [string]$script:appStateById[$app.Id] }
+        $instalado = $ids.ContainsKey($app.Id) -or ($msi -is [hashtable] -and $msi.ContainsKey($app.Id))
+        if ($instalado) {
+            $script:appStateById[$app.Id] = 'Instalado'
+            $script:appCheckedById[$app.Id] = $false
+            $instalados++
+        } elseif ($estado -eq 'Instalado') {
+            $script:appStateById[$app.Id] = ''
+        }
+    }
+    Update-AppList
+    Add-TabLog $script:prgLog ('Programas ya instalados detectados: {0} de {1}' -f $instalados, $script:appCatalog.Count) 'OK'
 }
 
 $script:btnProgramsInstall.add_Click({
@@ -15973,7 +16143,7 @@ function Hide-TabBusy {
 # ventana con el resultado (último objeto devuelto) o con el mensaje de error.
 $script:bgJobs = New-Object System.Collections.Generic.List[object]
 $script:bgTimer = New-Object System.Windows.Forms.Timer
-$script:bgTimer.Interval = 250
+$script:bgTimer.Interval = 150
 $script:bgTimer.add_Tick({ Step-BackgroundCalls })
 
 # Funciones indicadas más todas las del script a las que llaman (recursivo).
@@ -16004,41 +16174,95 @@ function Start-BackgroundCall {
         [string]$Command,
         [scriptblock]$OnComplete
     )
+    # En la autoprueba de la interfaz (-UiSmokeTest) se ejecuta en el momento, en la
+    # propia ventana: la prueba comprueba el resultado justo después de llamar.
+    if ($UiSmokeTest) {
+        foreach ($k in $Variables.Keys) { Set-Variable -Name $k -Value $Variables[$k] }
+        $resultadoInmediato = $null
+        $motivoInmediato = ''
+        try {
+            $salidaInmediata = @(& ([scriptblock]::Create($Command)))
+            if ($salidaInmediata.Count -gt 0) { $resultadoInmediato = $salidaInmediata[$salidaInmediata.Count - 1] }
+        } catch {
+            $motivoInmediato = $_.Exception.Message
+        }
+        if ($null -eq $resultadoInmediato -and -not $motivoInmediato) { $motivoInmediato = 'no se ha obtenido ningún resultado' }
+        & $OnComplete $resultadoInmediato $motivoInmediato
+        return
+    }
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $funciones = @(Get-FunctionClosure $Functions)
+    # Variables $script: que usan esas funciones: se copia su valor actual. Las
+    # tablas (cachés) se pasan como copia para no modificarlas desde dos hilos.
+    foreach ($f in $funciones) {
+        $ast = (Get-Item -LiteralPath ('function:' + $f)).ScriptBlock.Ast
+        $usadas = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.VariablePath.IsScript }, $true)
+        foreach ($va in $usadas) {
+            $nombreVar = $va.VariablePath.UserPath -replace '^(?i)script:', ''
+            if (-not $nombreVar -or $Variables.ContainsKey($nombreVar)) { continue }
+            $valor = Get-Variable -Name $nombreVar -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+            if ($valor -is [hashtable]) { $valor = $valor.Clone() }
+            $Variables[$nombreVar] = $valor
+        }
+    }
     # Variables que usan las funciones comunes (Write-Diag, comprobaciones de administrador).
     foreach ($k in @('DiagFile', 'DiagFallback', 'IsAdmin', 'AppName', 'WinBuild')) {
         if (-not $Variables.ContainsKey($k)) { $Variables[$k] = Get-Variable -Name $k -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
     }
-    foreach ($f in (Get-FunctionClosure $Functions)) {
+    foreach ($f in $funciones) {
         $definicion = (Get-Item -LiteralPath ('function:' + $f) -ErrorAction Stop).Definition
         $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($f, $definicion)))
     }
     foreach ($k in $Variables.Keys) {
         $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($k, $Variables[$k], '')))
     }
+    # El runspace se abre sin esperar (abrirlo tarda medio segundo); el trabajo
+    # empieza en cuanto está listo (ver Step-BackgroundCalls).
     $rs = $null
-    $ps = $null
     try {
         $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
-        $rs.Open()
-        $ps = [System.Management.Automation.PowerShell]::Create()
-        $ps.Runspace = $rs
-        [void]$ps.AddScript($Command)
-        $handle = $ps.BeginInvoke()
+        $rs.OpenAsync()
     } catch {
-        if ($ps) { try { $ps.Dispose() } catch { } }
         if ($rs) { try { $rs.Dispose() } catch { } }
         throw
     }
     $script:bgJobs.Add([pscustomobject]@{
-        Name = $Name; PS = $ps; Runspace = $rs; Handle = $handle; OnComplete = $OnComplete
-        Watch = [System.Diagnostics.Stopwatch]::StartNew()
+        Name = $Name; PS = $null; Runspace = $rs; Handle = $null; Command = $Command; OnComplete = $OnComplete
+        Failure = ''; Watch = [System.Diagnostics.Stopwatch]::StartNew()
     })
     $script:bgTimer.Start()
 }
 
 function Step-BackgroundCalls {
     foreach ($job in @($script:bgJobs.ToArray())) {
+        if (-not $job.PS -and -not $job.Failure) {
+            $estado = $job.Runspace.RunspaceStateInfo.State
+            if ($estado -eq [System.Management.Automation.Runspaces.RunspaceState]::Opened) {
+                try {
+                    $ps = [System.Management.Automation.PowerShell]::Create()
+                    $ps.Runspace = $job.Runspace
+                    [void]$ps.AddScript($job.Command)
+                    $job.Handle = $ps.BeginInvoke()
+                    $job.PS = $ps
+                } catch {
+                    $job.Failure = $_.Exception.Message
+                }
+                if (-not $job.Failure) { continue }
+            } elseif ($estado -eq [System.Management.Automation.Runspaces.RunspaceState]::Broken) {
+                $job.Failure = 'no se pudo preparar el trabajo en segundo plano'
+                try { $job.Failure = [string]$job.Runspace.RunspaceStateInfo.Reason.Message } catch { }
+            } else {
+                continue
+            }
+        }
+        if ($job.Failure) {
+            [void]$script:bgJobs.Remove($job)
+            if ($job.PS) { try { $job.PS.Dispose() } catch { } }
+            try { $job.Runspace.Dispose() } catch { }
+            Write-Diag ('Trabajo en segundo plano "{0}" no se pudo iniciar: {1}' -f $job.Name, $job.Failure)
+            try { & $job.OnComplete $null $job.Failure } catch { Write-Diag ('ERROR al terminar "{0}": {1}' -f $job.Name, $_.Exception.ToString()) }
+            continue
+        }
         if (-not $job.Handle.IsCompleted) { continue }
         [void]$script:bgJobs.Remove($job)
         $resultado = $null
@@ -16071,7 +16295,7 @@ function Step-BackgroundCalls {
 function Stop-BackgroundCalls {
     try { $script:bgTimer.Stop() } catch { }
     foreach ($job in @($script:bgJobs.ToArray())) {
-        try { [void]$job.PS.BeginStop($null, $null) } catch { }
+        if ($job.PS) { try { [void]$job.PS.BeginStop($null, $null) } catch { } }
     }
     $script:bgJobs.Clear()
 }
@@ -16297,31 +16521,31 @@ $script:form.add_Shown({
     Write-Diag 'Ventana mostrada. Cargando servicios...'
     $script:statusLabel.Text = 'Cargando servicios...'
     [System.Windows.Forms.Application]::DoEvents()
-    $script:form.UseWaitCursor = $true
-    $cronometro = [System.Diagnostics.Stopwatch]::StartNew()
-    $cartelServicios = $null
+    # La lista de servicios se lee en segundo plano; mientras, la ventana responde.
+    $script:svcLoadWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Show-TabBusy $tabServices 'Cargando los servicios de Windows...'
     try {
-        $cartelServicios = New-LoadingOverlay 'Cargando los servicios de Windows...'
-        $tabServices.Controls.Add($cartelServicios)
-        $cartelServicios.BringToFront()
-        $cartelServicios.Refresh()
-    } catch { }
-    try {
-        Update-ServiceGrid
-        Update-SystemInfoLabel
+        Start-BackgroundCall -Name 'Servicios de Windows' -Functions @('Get-ServiceSnapshot') `
+            -Command '$lista = @(Get-ServiceSnapshot); [pscustomobject]@{ Services = $lista }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-ServiceLoad $Result $ErrorMessage }
     } catch {
-        Write-Diag ('ERROR cargando servicios: ' + $_.Exception.ToString())
-        [void][System.Windows.Forms.MessageBox]::Show(
-            ("No se pudo cargar la lista de servicios:`n`n{0}`n`nDetalle en: {1}" -f $_.Exception.Message, $script:DiagFile),
-            "$script:AppName - error", 'OK', 'Error')
-    } finally {
-        if ($cartelServicios) {
-            try { $tabServices.Controls.Remove($cartelServicios) } catch { }
-            try { $cartelServicios.Dispose() } catch { }
-        }
-        $script:form.UseWaitCursor = $false
-        $cronometro.Stop()
-        Write-Diag ('Carga de servicios completada en {0:N2} s.' -f $cronometro.Elapsed.TotalSeconds)
+        Complete-ServiceLoad $null $_.Exception.Message
+    }
+    # La línea de información del sistema va aparte, para que la lista de servicios no la espere.
+    try {
+        Start-BackgroundCall -Name 'Información del sistema' -Functions @('Get-SystemInfoText') `
+            -Command '$info = Get-SystemInfoText; [pscustomobject]@{ SystemInfo = [string]$info }' `
+            -OnComplete {
+                param($Result, $ErrorMessage)
+                if ($Result -and $Result.SystemInfo) {
+                    if ($script:lblSystemInfo) { $script:lblSystemInfo.Text = [string]$Result.SystemInfo }
+                    Write-Log ([string]$Result.SystemInfo)
+                } else {
+                    Write-Diag ('ERROR leyendo la información del sistema: ' + $ErrorMessage)
+                }
+            }
+    } catch {
+        Write-Diag ('ERROR leyendo la información del sistema: ' + $_.Exception.Message)
     }
 
     Write-Log ('{0} v{1} listo.' -f $script:AppName, $script:AppVersion) 'STEP'
@@ -16330,7 +16554,6 @@ $script:form.add_Shown({
     } else {
         Write-Log 'Modo de ejecución: usuario limitado. No se podrán detener ni deshabilitar servicios.' 'WARN'
     }
-    Write-Log $script:lblSystemInfo.Text
     Write-Log 'Pestaña Optimización: marca las tareas y pulsa "Ejecutar seleccionadas".'
     Write-Log 'Antes de cambiar nada, ejecuta la tarea "Crear punto de restauración".'
     $script:statusLabel.Text = 'Listo'
@@ -16342,19 +16565,13 @@ $script:form.add_Shown({
 
     Add-TabLog $script:prgLog 'Marca los programas que quieras instalar y pulsa "Instalar seleccionados".'
     Add-TabLog $script:prgLog ('Programas disponibles en el catalogo: {0}' -f $script:appCatalog.Count)
+    # winget se comprueba en segundo plano (Complete-WingetCheck).
     try {
-        $script:statusLabel.Text = 'Comprobando winget...'
-        [System.Windows.Forms.Application]::DoEvents()
-        [void](Test-Winget)
-        Update-WingetLabel
-        if ($script:wingetReady) {
-            Add-TabLog $script:prgLog ('winget {0} disponible' -f $script:wingetVersion) 'OK'
-            if ($script:wingetPath) { Add-TabLog $script:prgLog ('Ruta: {0}' -f $script:wingetPath) }
-        } else {
-            Add-TabLog $script:prgLog 'winget no está disponible. Pulsa "Abrir Store" e instala "Instalador de aplicaciones" (App Installer).' 'WARN'
-        }
+        Start-BackgroundCall -Name 'Comprobación de winget' -Functions @('Test-Winget') `
+            -Command '$listo = [bool](Test-Winget); [pscustomobject]@{ Ready = $listo; Path = [string]$script:wingetPath; Version = [string]$script:wingetVersion }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-WingetCheck $Result $ErrorMessage }
     } catch {
-        Add-TabLog $script:prgLog ('No se pudo comprobar winget: {0}' -f $_.Exception.Message) 'ERROR'
+        Complete-WingetCheck $null $_.Exception.Message
     }
 
     # La pestaña Equipo detecta el hardware cuando se abre por primera vez
