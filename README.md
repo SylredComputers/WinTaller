@@ -64,6 +64,7 @@ La ventana tiene cuatro pestañas:
 
 ### 🛡️ Protección
 - **Seguridad:** revisión del equipo (antivirus, firewall, UAC, SMBv1, BitLocker, arranque seguro, actualizaciones, cuentas, programas de inicio sin firma) y análisis con **Microsoft Defender**: rápido, completo, de una carpeta o USB y sin conexión.
+- **Antivirus (opcional):** si tienes instalado [Sylred Antivirus](https://github.com/SylredComputers/sylred-antivirus) (gratuito, basado en ClamAV), muestra su estado y permite analizar, actualizar firmas y poner amenazas en cuarentena. Si no está instalado, lo descarga de su publicación oficial y comprueba el SHA-256 antes de abrir el instalador. WinTaller no incluye ningún motor antivirus.
 - **Puertos:** escanea los **puertos abiertos** del equipo, indica qué programa los usa (con su firma digital), si el cortafuegos deja entrar conexiones y cuáles conviene revisar. Permite bloquear un puerto y quitar el bloqueo. Detecta cortafuegos de terceros como TinyWall.
 - **Privacidad:** busca la **telemetría** de Windows y de los programas instalados (Office, Edge, Firefox, Visual Studio, .NET, NVIDIA, Intel, HP, Dell…) y la desactiva. Todo se puede volver a activar.
 - **Copias:** copia de carpetas con **robocopy** (con verificación) o **imagen completa del sistema** con wbadmin.

@@ -9,6 +9,7 @@
       * Reactivar servicios (tipo de inicio Manual).
       * Aplicar tareas habituales de optimización y limpieza.
       * Escanear los puertos abiertos y la telemetría del equipo.
+      * Ver y controlar Sylred Antivirus si está instalado (opcional).
 
     Uso:
       powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1
@@ -42,7 +43,7 @@ try {
 } catch { }
 
 $script:AppName    = 'WinTaller'
-$script:AppVersion = '2.1.2'
+$script:AppVersion = '2.2.0'
 $script:IsAdmin    = $false
 $script:busy       = $false
 $script:optCancel  = $false
@@ -3690,6 +3691,419 @@ function Invoke-Optimization {
 # Autocomprobacion sin interfaz
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Sylred Antivirus: detección y cliente de su servicio (sin interfaz)
+# ---------------------------------------------------------------------------
+# WinTaller no incluye ni instala ClamAV. Sylred Antivirus se instala aparte y
+# WinTaller solo actúa como cliente de su servicio por la tubería local
+# \\.\pipe\SylredAV (protocolo en docs/IPC.md del repositorio de Sylred).
+# No se escribe nada en el registro ni en las carpetas de Sylred y no se toca
+# Microsoft Defender. Si Sylred no está instalado, el resto del programa
+# funciona igual.
+
+$script:SylredUninstallSubKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C2A51-6B7E-4D1A-9C55-5A1E2B7D9F10}_is1'
+$script:SylredServiceName  = 'SylredAV'
+$script:SylredPipeName     = 'SylredAV'
+$script:SylredExeName      = 'SylredAV.exe'
+$script:SylredApiLatest    = 'https://api.github.com/repos/SylredComputers/sylred-antivirus/releases/latest'
+$script:SylredDownloadBase = 'https://github.com/SylredComputers/sylred-antivirus/releases/download/'
+$script:SylredReleasesUrl  = 'https://github.com/SylredComputers/sylred-antivirus/releases/'
+$script:SylredNoData       = 'dato no disponible'
+
+# Solo se abren enlaces de las publicaciones oficiales del proyecto.
+function Test-SylredUrl {
+    param([string]$Url)
+    if (-not $Url) { return $false }
+    if ($Url -match '[\s"<>\\]') { return $false }
+    return $Url.StartsWith($script:SylredReleasesUrl, [System.StringComparison]::Ordinal)
+}
+
+# Carpeta local absoluta y existente, o '' si el valor no es válido.
+function ConvertTo-SylredDirectory {
+    param($Value)
+    if (-not ($Value -is [string])) { return '' }
+    $ruta = $Value.Trim().Trim('"').Trim()
+    if ($ruta -notmatch '^[A-Za-z]:\\') { return '' }
+    try {
+        $ruta = [System.IO.Path]::GetFullPath($ruta).TrimEnd('\')
+        if ($ruta.Length -eq 2) { $ruta += '\' }
+        if (Test-Path -LiteralPath $ruta -PathType Container) { return $ruta }
+    } catch { }
+    return ''
+}
+
+# Instalación de Sylred según su clave de desinstalación (vista de 64 y de 32 bits).
+function Get-SylredInstallInfo {
+    $info = [pscustomobject]@{ Installed = $false; InstallLocation = ''; Version = ''; ExePath = '' }
+    foreach ($vista in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = $null
+        $clave = $null
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $vista)
+            $clave = $base.OpenSubKey($script:SylredUninstallSubKey, $false)
+            if ($clave) {
+                $info.Installed = $true
+                $version = $clave.GetValue('DisplayVersion', $null)
+                if ($version -is [string] -and $version.Trim() -match '^[0-9A-Za-z.+\-]{1,40}$') { $info.Version = $version.Trim() }
+                $carpeta = ConvertTo-SylredDirectory ($clave.GetValue('InstallLocation', $null))
+                if ($carpeta) {
+                    $info.InstallLocation = $carpeta
+                    $exe = Join-Path $carpeta $script:SylredExeName
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) { $info.ExePath = $exe }
+                }
+            }
+        } catch {
+        } finally {
+            if ($clave) { $clave.Dispose() }
+            if ($base) { $base.Dispose() }
+        }
+        if ($info.Installed) { break }
+    }
+    return $info
+}
+
+function Get-SylredServiceState {
+    $estado = [pscustomobject]@{ Exists = $false; Status = ''; StartType = '' }
+    $svc = $null
+    try {
+        $svc = Get-Service -Name $script:SylredServiceName -ErrorAction Stop
+        $estado.Exists = $true
+        $estado.Status = [string]$svc.Status
+        try { $estado.StartType = [string]$svc.StartType } catch { }
+    } catch {
+    } finally {
+        if ($svc) { try { $svc.Dispose() } catch { } }
+    }
+    return $estado
+}
+
+# --- Lectura defensiva de las respuestas JSON --------------------------------
+# Si Sylred cambia de versión y falta un campo o cambia de tipo, se devuelve
+# $null y la interfaz muestra "dato no disponible" en vez de fallar.
+
+function Test-AvObject {
+    param($Value)
+    return ($null -ne $Value -and $Value.GetType().FullName -eq 'System.Management.Automation.PSCustomObject')
+}
+
+function Get-AvField {
+    param($Object, [string]$Path)
+    $actual = $Object
+    foreach ($parte in ($Path -split '\.')) {
+        if (-not (Test-AvObject $actual)) { return $null }
+        $propiedad = $actual.PSObject.Properties[$parte]
+        if (-not $propiedad) { return $null }
+        $actual = $propiedad.Value
+    }
+    # La coma evita que PowerShell desenrolle las listas: una lista vacía
+    # llegaría como $null y una de un elemento, como ese elemento suelto.
+    return ,$actual
+}
+
+# Texto limpio: sin caracteres de control ni marcas de dirección (que podrían
+# disfrazar el nombre de un archivo) y con longitud máxima.
+function ConvertTo-AvCleanText {
+    param([string]$Text, [int]$Max = 300)
+    if ($null -eq $Text) { return '' }
+    $t = ($Text -replace '[\x00-\x1F\x7F\u200E\u200F\u202A-\u202E\u2066-\u2069]', ' ').Trim()
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max - 1) + '…' }
+    return $t
+}
+
+function Get-AvString {
+    param($Object, [string]$Path, [int]$Max = 300)
+    $v = Get-AvField $Object $Path
+    if ($v -is [string]) { return (ConvertTo-AvCleanText $v $Max) }
+    return $null
+}
+
+function Test-AvNumber {
+    param($Value)
+    return ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal])
+}
+
+function Get-AvNumber {
+    param($Object, [string]$Path)
+    $v = Get-AvField $Object $Path
+    if (Test-AvNumber $v) { return [double]$v }
+    return $null
+}
+
+function Get-AvBool {
+    param($Object, [string]$Path)
+    $v = Get-AvField $Object $Path
+    if ($v -is [bool]) { return $v }
+    return $null
+}
+
+function Format-AvCount {
+    param($Value)
+    if ($null -eq $Value) { return $script:SylredNoData }
+    return ([double]$Value).ToString('N0', [System.Globalization.CultureInfo]::GetCultureInfo('es-ES'))
+}
+
+# Fechas de Sylred: segundos epoch (UTC). También acepta texto ISO 8601.
+function Format-AvDate {
+    param($Value)
+    try {
+        if (Test-AvNumber $Value) {
+            $s = [double]$Value
+            if ($s -gt 0 -and $s -lt 4102444800) {
+                return [DateTimeOffset]::FromUnixTimeMilliseconds([long]($s * 1000)).ToLocalTime().ToString('dd/MM/yyyy HH:mm')
+            }
+        } elseif ($Value -is [string]) {
+            $d = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
+                return $d.ToLocalTime().ToString('dd/MM/yyyy HH:mm')
+            }
+        }
+    } catch { }
+    return $script:SylredNoData
+}
+
+function Format-AvDuration {
+    param($Seconds)
+    if (-not (Test-AvNumber $Seconds) -or [double]$Seconds -lt 0 -or [double]$Seconds -gt 31536000) { return $script:SylredNoData }
+    return ('{0:hh\:mm\:ss}' -f [TimeSpan]::FromSeconds([math]::Floor([double]$Seconds)))
+}
+
+# Respuesta del servicio normalizada: Ok, Code, Error y Data.
+function ConvertTo-SylredReply {
+    param($Raw)
+    $r = [pscustomobject]@{ Ok = $false; Code = ''; Error = ''; Data = $null }
+    if (-not (Test-AvObject $Raw)) {
+        $r.Code = 'invalid'
+        $r.Error = 'el servicio ha enviado una respuesta no válida'
+        return $r
+    }
+    if ((Get-AvBool $Raw 'ok') -eq $true) {
+        $r.Ok = $true
+        $p = $Raw.PSObject.Properties['data']
+        if ($p) { $r.Data = $p.Value }
+        return $r
+    }
+    $r.Code = Get-AvString $Raw 'code' 40
+    if (-not $r.Code) { $r.Code = 'error' }
+    $r.Error = Get-AvString $Raw 'error' 300
+    if (-not $r.Error) { $r.Error = 'error sin descripción' }
+    return $r
+}
+
+# --- Cliente de la tubería ---------------------------------------------------
+# Se ejecuta en segundo plano (runspace) para que la ventana nunca se congele.
+# Mensajes: 4 bytes big-endian con la longitud + JSON UTF-8. Varias peticiones
+# por conexión. Las lecturas y escrituras tienen tiempo máximo: si el servicio
+# no responde, se cierra la conexión en lugar de quedarse esperando.
+$script:SylredPipeWorker = @'
+param([object[]]$Requests, [string]$PipeName, [int]$ConnectMs, [int]$IoMs, [int]$MaxBytes)
+$ErrorActionPreference = 'Stop'
+$resultado = [ordered]@{ Connected = $false; Error = ''; Responses = @() }
+$respuestas = New-Object System.Collections.Generic.List[object]
+$pipe = $null
+try {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName,
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous,
+        [System.Security.Principal.TokenImpersonationLevel]::Identification)
+    try {
+        $pipe.Connect($ConnectMs)
+    } catch {
+        $resultado.Error = 'nopipe'
+        return [pscustomobject]$resultado
+    }
+    $resultado.Connected = $true
+    $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+
+    function Read-Exact([int]$Count) {
+        $buffer = New-Object byte[] $Count
+        $leido = 0
+        while ($leido -lt $Count) {
+            $tarea = $pipe.ReadAsync($buffer, $leido, $Count - $leido)
+            if (-not $tarea.Wait($IoMs)) { throw 'el servicio no responde (tiempo de espera agotado)' }
+            $n = $tarea.Result
+            if ($n -le 0) { throw 'el servicio ha cerrado la conexión' }
+            $leido += $n
+        }
+        return ,$buffer
+    }
+
+    foreach ($peticion in $Requests) {
+        $json = ConvertTo-Json -InputObject $peticion -Depth 6 -Compress
+        $cuerpo = $utf8.GetBytes($json)
+        $cabecera = [BitConverter]::GetBytes([int]$cuerpo.Length)
+        if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($cabecera) }
+        $mensaje = New-Object byte[] (4 + $cuerpo.Length)
+        [Array]::Copy($cabecera, 0, $mensaje, 0, 4)
+        [Array]::Copy($cuerpo, 0, $mensaje, 4, $cuerpo.Length)
+        $tarea = $pipe.WriteAsync($mensaje, 0, $mensaje.Length)
+        if (-not $tarea.Wait($IoMs)) { throw 'el servicio no acepta la petición (tiempo de espera agotado)' }
+
+        $cabeceraR = Read-Exact 4
+        if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($cabeceraR) }
+        $longitud = [BitConverter]::ToUInt32($cabeceraR, 0)
+        if ($longitud -gt $MaxBytes) { throw ('respuesta demasiado grande ({0} bytes)' -f $longitud) }
+        $texto = ''
+        if ($longitud -gt 0) { $texto = $utf8.GetString((Read-Exact ([int]$longitud))) }
+        $objeto = $null
+        try { $objeto = ConvertFrom-Json -InputObject $texto } catch { $objeto = $null }
+        $respuestas.Add([pscustomobject]@{ Cmd = [string]$peticion.cmd; Raw = $objeto })
+    }
+} catch {
+    $ex = $_.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $resultado.Error = [string]$ex.Message
+} finally {
+    if ($pipe) { try { $pipe.Dispose() } catch { } }
+}
+$resultado.Responses = $respuestas.ToArray()
+return [pscustomobject]$resultado
+'@
+
+function New-SylredRequest {
+    param([string]$Command, [hashtable]$Arguments = @{})
+    return @{ cmd = $Command; args = $Arguments }
+}
+
+# Versión síncrona: solo para la autocomprobación (-SelfTest), sin ventana.
+function Invoke-SylredPipe {
+    param([object[]]$Requests)
+    $bloque = [scriptblock]::Create($script:SylredPipeWorker)
+    return (& $bloque -Requests $Requests -PipeName $script:SylredPipeName -ConnectMs 2500 -IoMs 10000 -MaxBytes 16MB)
+}
+
+# --- Descarga verificada del instalador --------------------------------------
+# Consulta la última publicación en GitHub, descarga el instalador y
+# SHA256SUMS.txt solo desde releases/download del repositorio oficial y
+# compara el SHA-256. Si no coincide, borra el archivo y devuelve el error.
+# Progreso y cancelación a través de la tabla compartida $Shared.
+$script:SylredDownloadWorker = @'
+param([string]$ApiUrl, [string]$DownloadBase, [string]$DestDir, [hashtable]$Shared)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$res = [ordered]@{ Ok = $false; Error = ''; Version = ''; File = ''; Hash = ''; Size = [long]0; Written = [datetime]::MinValue }
+$archivo = $null
+$sumas = $null
+
+function Receive-File([string]$Url, [string]$Destino, [long]$Maximo, [bool]$Progreso) {
+    $peticion = [System.Net.HttpWebRequest]::Create($Url)
+    $peticion.UserAgent = 'WinTaller'
+    $peticion.AllowAutoRedirect = $true
+    $peticion.MaximumAutomaticRedirections = 5
+    $peticion.Timeout = 30000
+    $peticion.ReadWriteTimeout = 60000
+    $respuesta = $peticion.GetResponse()
+    try {
+        $final = $respuesta.ResponseUri
+        if ($final.Scheme -ne 'https' -or -not ($final.Host -eq 'github.com' -or $final.Host.EndsWith('.githubusercontent.com'))) {
+            throw ('la descarga se ha redirigido a un servidor no esperado ({0})' -f $final.Host)
+        }
+        $total = [long]$respuesta.ContentLength
+        if ($total -gt $Maximo) { throw 'el archivo es más grande de lo esperado' }
+        if ($Progreso) { $Shared.Total = $total }
+        $entrada = $respuesta.GetResponseStream()
+        $salida = New-Object System.IO.FileStream($Destino, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $buffer = New-Object byte[] 81920
+            $leidos = [long]0
+            while (($n = $entrada.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                if ($Shared.Cancel) { throw 'descarga cancelada' }
+                $leidos += $n
+                if ($leidos -gt $Maximo) { throw 'el archivo es más grande de lo esperado' }
+                $salida.Write($buffer, 0, $n)
+                if ($Progreso) { $Shared.Bytes = $leidos }
+            }
+        } finally {
+            $salida.Dispose()
+            $entrada.Dispose()
+        }
+    } finally {
+        $respuesta.Close()
+    }
+}
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $Shared.Stage = 'Consultando la última versión publicada en GitHub...'
+    $api = [System.Net.HttpWebRequest]::Create($ApiUrl)
+    $api.UserAgent = 'WinTaller'
+    $api.Accept = 'application/vnd.github+json'
+    $api.Timeout = 30000
+    $api.ReadWriteTimeout = 30000
+    $respuestaApi = $api.GetResponse()
+    try {
+        $lector = New-Object System.IO.StreamReader($respuestaApi.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $textoApi = $lector.ReadToEnd()
+        $lector.Dispose()
+    } finally {
+        $respuestaApi.Close()
+    }
+    if ($textoApi.Length -gt 2MB) { throw 'la respuesta de GitHub es demasiado grande' }
+    $publicacion = ConvertFrom-Json -InputObject $textoApi
+
+    $etiqueta = [string]$publicacion.tag_name
+    if (-not ($etiqueta -match '^v?(\d{1,4}\.\d{1,4}\.\d{1,4})$')) { throw ('la versión publicada no tiene un formato válido ({0})' -f $etiqueta) }
+    $version = $Matches[1]
+    $nombre = 'SylredAntivirus-{0}-x64-setup.exe' -f $version
+    $urlExe = '{0}{1}/{2}' -f $DownloadBase, $etiqueta, $nombre
+    $urlSumas = '{0}{1}/SHA256SUMS.txt' -f $DownloadBase, $etiqueta
+    $activoExe = $null
+    $activoSumas = $null
+    foreach ($a in @($publicacion.assets)) {
+        if ([string]$a.name -ceq $nombre) { $activoExe = $a }
+        elseif ([string]$a.name -ceq 'SHA256SUMS.txt') { $activoSumas = $a }
+    }
+    if (-not $activoExe) { throw ('la publicación {0} no incluye {1}' -f $etiqueta, $nombre) }
+    if (-not $activoSumas) { throw ('la publicación {0} no incluye SHA256SUMS.txt' -f $etiqueta) }
+    if ([string]$activoExe.browser_download_url -cne $urlExe -or [string]$activoSumas.browser_download_url -cne $urlSumas) {
+        throw 'las direcciones de descarga no son las del repositorio oficial'
+    }
+    $res.Version = $version
+
+    $Shared.Stage = 'Descargando SHA256SUMS.txt...'
+    $sumas = Join-Path $DestDir ('wintaller_sylred_{0}.sha256' -f ([guid]::NewGuid().ToString('N')))
+    Receive-File $urlSumas $sumas 65536 $false
+    $esperado = $null
+    foreach ($linea in [System.IO.File]::ReadAllLines($sumas)) {
+        if ($linea -match '^\s*([0-9A-Fa-f]{64})\s+\*?(\S.*?)\s*$' -and $Matches[2] -ceq $nombre) {
+            $esperado = $Matches[1].ToUpperInvariant()
+            break
+        }
+    }
+    if (-not $esperado) { throw ('SHA256SUMS.txt no contiene el hash de {0}' -f $nombre) }
+
+    $Shared.Stage = ('Descargando {0}...' -f $nombre)
+    $archivo = Join-Path $DestDir ('wintaller_{0}_{1}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)), $nombre)
+    Receive-File $urlExe $archivo 1GB $true
+
+    $Shared.Stage = 'Comprobando el SHA-256...'
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $flujo = [System.IO.File]::OpenRead($archivo)
+    try {
+        $obtenido = ([BitConverter]::ToString($sha.ComputeHash($flujo)) -replace '-', '').ToUpperInvariant()
+    } finally {
+        $flujo.Dispose()
+        $sha.Dispose()
+    }
+    if ($obtenido -cne $esperado) {
+        throw ("el SHA-256 del instalador no coincide con el publicado.`nEsperado: {0}`nObtenido: {1}`nSe ha borrado el archivo descargado." -f $esperado, $obtenido)
+    }
+    $infoArchivo = Get-Item -LiteralPath $archivo
+    $res.Ok = $true
+    $res.File = $archivo
+    $res.Hash = $obtenido
+    $res.Size = [long]$infoArchivo.Length
+    $res.Written = $infoArchivo.LastWriteTimeUtc
+} catch {
+    $ex = $_.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $res.Error = [string]$ex.Message
+    if ($archivo) { try { Remove-Item -LiteralPath $archivo -Force -ErrorAction SilentlyContinue } catch { } }
+} finally {
+    if ($sumas) { try { Remove-Item -LiteralPath $sumas -Force -ErrorAction SilentlyContinue } catch { } }
+}
+return [pscustomobject]$res
+'@
+
+
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
     Write-Host ("Servicios encontrados: {0}" -f $snap.Count)
@@ -3734,6 +4148,31 @@ if ($SelfTest) {
     $otrasUnidades = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -ne $env:SystemDrive })
     Write-Host ('Unidades para la imagen distintas de {0}: {1}' -f $env:SystemDrive, $otrasUnidades.Count)
     Write-Host ('Espacio libre en {0}: {1} GB' -f $env:SystemDrive, (Get-FreeSpaceGB))
+    Write-Host ''
+    Write-Host '--- Sylred Antivirus (solo lectura, opcional) ---'
+    $sylred = Get-SylredInstallInfo
+    if ($sylred.Installed) {
+        Write-Host ('Instalado: sí | versión: {0} | carpeta: {1} | interfaz: {2}' -f $sylred.Version, $sylred.InstallLocation, [bool]$sylred.ExePath)
+    } else {
+        Write-Host 'Instalado: no'
+    }
+    $svcSylred = Get-SylredServiceState
+    if ($svcSylred.Exists) {
+        Write-Host ('Servicio SylredAV: {0} (inicio {1})' -f $svcSylred.Status, $svcSylred.StartType)
+        if ($svcSylred.Status -eq 'Running') {
+            $pruebaSylred = Invoke-SylredPipe @((New-SylredRequest 'ping'), (New-SylredRequest 'status'))
+            if ($pruebaSylred.Connected -and @($pruebaSylred.Responses).Count -eq 2) {
+                $pong = ConvertTo-SylredReply $pruebaSylred.Responses[0].Raw
+                $est = ConvertTo-SylredReply $pruebaSylred.Responses[1].Raw
+                Write-Host ('Tubería: conectada | ping: {0} | protección: {1} | motor: {2}' -f $pong.Data,
+                    (Get-AvString $est.Data 'protection.level' 20), (Get-AvString $est.Data 'engine.state' 20))
+            } else {
+                Write-Host ('Tubería: sin conexión ({0})' -f $pruebaSylred.Error)
+            }
+        }
+    } else {
+        Write-Host 'Servicio SylredAV: no existe'
+    }
     exit 0
 }
 
@@ -3865,6 +4304,17 @@ $script:form.add_FormClosing({
         }
         try { Stop-SecurityJob -Silent } catch { }
     }
+    if ($script:avDlJob) {
+        $respuesta = [System.Windows.Forms.MessageBox]::Show(
+            "Se está descargando Sylred Antivirus.`n`nSi cierras ahora se cancelará la descarga. Cerrar igualmente?",
+            "$script:AppName - confirmar", 'YesNo', 'Question')
+        if ($respuesta -ne 'Yes') {
+            $eventArgs.Cancel = $true
+            return
+        }
+    }
+    # Los análisis de Sylred los hace su servicio: siguen aunque se cierre WinTaller.
+    try { Stop-AvAll } catch { }
 })
 
 $rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -3886,7 +4336,7 @@ $rootLayout.Controls.Add($tabs, 0, 0)
 #   Sistema       -> Servicios, Inicio, Drivers
 #   Optimización  -> Limpieza y mantenimiento, Rendimiento
 #   Programas     -> Instalar, Desinstalar
-#   Protección    -> Seguridad, Puertos, Privacidad, Copias
+#   Protección    -> Seguridad, Antivirus, Puertos, Privacidad, Copias
 function New-MainTab {
     param([string]$Text)
     $pagina = New-Object System.Windows.Forms.TabPage
@@ -12041,6 +12491,1293 @@ Add-TabLog $script:secLog 'Los análisis, la actualización de firmas y eliminar
 
 
 # ---------------------------------------------------------------------------
+# Subpestaña: Antivirus (Sylred Antivirus)
+# ---------------------------------------------------------------------------
+# Integración opcional con Sylred Antivirus, que se instala aparte. WinTaller
+# solo lee el estado de su servicio y le pide acciones sin privilegios
+# (analizar, actualizar firmas, cuarentena). Restaurar, eliminar, ignorar y
+# cambiar ajustes se hace en la interfaz de Sylred. La comunicación con el
+# servicio y la descarga van en segundo plano: la ventana nunca se congela.
+
+$tabAntivirus = New-Object System.Windows.Forms.TabPage
+$tabAntivirus.Text = 'Antivirus'
+$tabAntivirus.Padding = New-Object System.Windows.Forms.Padding(8)
+$tabAntivirus.UseVisualStyleBackColor = $true
+# (Antivirus se coloca en Protección al final, ver Set-SubTabOrder)
+
+$script:avColorOk     = [System.Drawing.Color]::FromArgb(0, 130, 0)
+$script:avColorWarn   = [System.Drawing.Color]::FromArgb(200, 110, 0)
+$script:avColorDanger = [System.Drawing.Color]::FromArgb(200, 0, 0)
+$script:avColorGray   = [System.Drawing.Color]::FromArgb(90, 90, 90)
+$script:avColorText   = [System.Drawing.Color]::FromArgb(30, 30, 30)
+
+$avLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$avLayout.Dock = 'Fill'
+$avLayout.ColumnCount = 1
+$avLayout.RowCount = 4
+[void]$avLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
+[void]$avLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$avLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
+[void]$avLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$tabAntivirus.Controls.Add($avLayout)
+
+$avHeader = New-Object System.Windows.Forms.TableLayoutPanel
+$avHeader.Dock = 'Fill'
+$avHeader.ColumnCount = 2
+$avHeader.RowCount = 1
+[void]$avHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 65)))
+[void]$avHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
+$avLayout.Controls.Add($avHeader, 0, 0)
+
+$lblAvInfo = New-Object System.Windows.Forms.Label
+$lblAvInfo.Dock = 'Fill'
+$lblAvInfo.TextAlign = 'MiddleLeft'
+$lblAvInfo.AutoEllipsis = $true
+$lblAvInfo.Text = 'Sylred Antivirus (motor ClamAV) se instala aparte. WinTaller solo consulta su servicio y no toca Microsoft Defender.'
+$avHeader.Controls.Add($lblAvInfo, 0, 0)
+
+$script:lblAvResumen = New-Object System.Windows.Forms.Label
+$script:lblAvResumen.Dock = 'Fill'
+$script:lblAvResumen.TextAlign = 'MiddleRight'
+$script:lblAvResumen.AutoEllipsis = $true
+$script:lblAvResumen.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$script:lblAvResumen.ForeColor = $script:avColorGray
+$script:lblAvResumen.Text = 'Sin comprobar'
+$avHeader.Controls.Add($script:lblAvResumen, 1, 0)
+
+# Aviso de versión nueva (solo visible cuando Sylred lo indica)
+$script:lnkAvUpdate = New-Object System.Windows.Forms.LinkLabel
+$script:lnkAvUpdate.Dock = 'Fill'
+$script:lnkAvUpdate.AutoSize = $false
+$script:lnkAvUpdate.Height = 28
+$script:lnkAvUpdate.TextAlign = 'MiddleLeft'
+$script:lnkAvUpdate.Padding = New-Object System.Windows.Forms.Padding(8, 0, 8, 0)
+$script:lnkAvUpdate.BackColor = [System.Drawing.Color]::FromArgb(255, 244, 214)
+$script:lnkAvUpdate.Visible = $false
+$avLayout.Controls.Add($script:lnkAvUpdate, 0, 1)
+
+$avButtons = New-Object System.Windows.Forms.TableLayoutPanel
+$avButtons.Dock = 'Fill'
+$avButtons.ColumnCount = 2
+$avButtons.RowCount = 1
+[void]$avButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 72)))
+[void]$avButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 28)))
+$avLayout.Controls.Add($avButtons, 0, 2)
+
+$avButtonsLeft = New-Object System.Windows.Forms.FlowLayoutPanel
+$avButtonsLeft.Dock = 'Fill'
+$avButtonsLeft.WrapContents = $false
+$avButtonsLeft.FlowDirection = 'LeftToRight'
+$avButtons.Controls.Add($avButtonsLeft, 0, 0)
+
+$script:btnAvQuick = New-ActionButton 'Análisis rápido' ([System.Drawing.Color]::FromArgb(0, 120, 215)) ([System.Drawing.Color]::White)
+$avButtonsLeft.Controls.Add($script:btnAvQuick)
+$script:btnAvFull = New-ActionButton 'Análisis completo'
+$avButtonsLeft.Controls.Add($script:btnAvFull)
+$script:btnAvFolder = New-ActionButton 'Analizar carpeta...'
+$avButtonsLeft.Controls.Add($script:btnAvFolder)
+$script:btnAvUpdate = New-ActionButton 'Actualizar firmas'
+$avButtonsLeft.Controls.Add($script:btnAvUpdate)
+$script:btnAvStop = New-ActionButton 'Detener análisis'
+$avButtonsLeft.Controls.Add($script:btnAvStop)
+
+$avButtonsRight = New-Object System.Windows.Forms.FlowLayoutPanel
+$avButtonsRight.Dock = 'Fill'
+$avButtonsRight.WrapContents = $false
+$avButtonsRight.FlowDirection = 'RightToLeft'
+$avButtons.Controls.Add($avButtonsRight, 1, 0)
+
+$script:btnAvOpen = New-ActionButton 'Abrir Sylred Antivirus'
+$avButtonsRight.Controls.Add($script:btnAvOpen)
+
+foreach ($b in @($script:btnAvQuick, $script:btnAvFull, $script:btnAvFolder, $script:btnAvUpdate, $script:btnAvStop, $script:btnAvOpen)) { $b.Enabled = $false }
+
+$avTip = New-Object System.Windows.Forms.ToolTip
+$avTip.SetToolTip($script:btnAvQuick, 'Sylred analiza las zonas donde suele esconderse el malware. Tarda unos minutos.')
+$avTip.SetToolTip($script:btnAvFull, 'Sylred analiza todos los discos fijos. Puede tardar varias horas.')
+$avTip.SetToolTip($script:btnAvFolder, 'Sylred analiza solo la carpeta o unidad local que elijas.')
+$avTip.SetToolTip($script:btnAvUpdate, 'Descarga las últimas firmas de ClamAV (FreshClam).')
+$avTip.SetToolTip($script:btnAvStop, 'Detiene el análisis de Sylred que está en curso.')
+$avTip.SetToolTip($script:btnAvOpen, 'Abre la interfaz de Sylred Antivirus: ajustes, cuarentena, restaurar o eliminar amenazas.')
+
+$script:avSplit = New-Object System.Windows.Forms.SplitContainer
+$script:avSplit.Dock = 'Fill'
+$script:avSplit.Orientation = 'Vertical'
+$script:avSplit.SplitterWidth = 6
+$script:avSplit.BackColor = [System.Drawing.Color]::FromArgb(230, 230, 232)
+$avLayout.Controls.Add($script:avSplit, 0, 3)
+
+# --- Panel izquierdo: tres vistas (no instalado / servicio detenido / en marcha)
+
+function New-AvCard {
+    param([string]$Title)
+    $grupo = New-Object System.Windows.Forms.GroupBox
+    $grupo.Text = $Title
+    $grupo.Dock = 'Fill'
+    $grupo.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 10)
+    $grupo.BackColor = [System.Drawing.SystemColors]::Control
+    $grupo.Visible = $false
+    $tabla = New-Object System.Windows.Forms.TableLayoutPanel
+    $tabla.Dock = 'Fill'
+    $tabla.ColumnCount = 1
+    $tabla.RowCount = 4
+    [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
+    [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 22)))
+    [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 24)))
+    $grupo.Controls.Add($tabla)
+    $texto = New-Object System.Windows.Forms.Label
+    $texto.Dock = 'Fill'
+    $texto.AutoSize = $false
+    $texto.ForeColor = [System.Drawing.Color]::FromArgb(50, 50, 50)
+    $tabla.Controls.Add($texto, 0, 0)
+    $botones = New-Object System.Windows.Forms.FlowLayoutPanel
+    $botones.Dock = 'Fill'
+    $botones.WrapContents = $false
+    $botones.FlowDirection = 'LeftToRight'
+    $tabla.Controls.Add($botones, 0, 1)
+    $barra = New-Object System.Windows.Forms.ProgressBar
+    $barra.Dock = 'Fill'
+    $barra.Style = 'Blocks'
+    $barra.MarqueeAnimationSpeed = 30
+    $barra.Visible = $false
+    $tabla.Controls.Add($barra, 0, 2)
+    $estado = New-Object System.Windows.Forms.Label
+    $estado.Dock = 'Fill'
+    $estado.TextAlign = 'MiddleLeft'
+    $estado.AutoEllipsis = $true
+    $estado.ForeColor = $script:avColorGray
+    $tabla.Controls.Add($estado, 0, 3)
+    $script:avSplit.Panel1.Controls.Add($grupo)
+    return [pscustomobject]@{ Group = $grupo; Text = $texto; Buttons = $botones; Bar = $barra; Status = $estado }
+}
+
+# Vista 1: Sylred no está instalado
+$script:avCardMissing = New-AvCard 'Sylred Antivirus no está instalado'
+$script:avCardMissing.Text.Text = (@(
+    'Sylred Antivirus es un antivirus gratuito para Windows basado en el motor ClamAV, de Sylred Computers. Se instala aparte: WinTaller solo muestra su estado y le envía órdenes (analizar, actualizar firmas, poner en cuarentena). No incluye ni duplica el motor.',
+    '',
+    'Antes de instalarlo:',
+    '  •  Necesita unos 2 GB de memoria RAM para el motor y las firmas de virus.',
+    '  •  El instalador no está firmado digitalmente: Windows SmartScreen puede mostrar "Windows protegió su PC". Pulsa "Más información" y "Ejecutar de todas formas" solo si lo has descargado desde aquí.',
+    '  •  No desactiva ni modifica Microsoft Defender ni otras protecciones.',
+    '',
+    'La descarga se hace desde la página oficial del proyecto en GitHub y se comprueba su SHA-256 antes de ejecutar el instalador. El instalador es el normal de Sylred (no es una instalación silenciosa).'
+) -join [Environment]::NewLine)
+$script:btnAvInstall = New-ActionButton 'Descargar e instalar Sylred Antivirus' ([System.Drawing.Color]::FromArgb(0, 120, 215)) ([System.Drawing.Color]::White)
+$script:avCardMissing.Buttons.Controls.Add($script:btnAvInstall)
+$script:btnAvCancelDownload = New-ActionButton 'Cancelar descarga'
+$script:btnAvCancelDownload.Visible = $false
+$script:avCardMissing.Buttons.Controls.Add($script:btnAvCancelDownload)
+$script:btnAvProject = New-ActionButton 'Ver el proyecto en GitHub'
+$script:avCardMissing.Buttons.Controls.Add($script:btnAvProject)
+
+# Vista 2: instalado con el servicio detenido
+$script:avCardStopped = New-AvCard 'Servicio de Sylred Antivirus detenido'
+$script:avCardStopped.Text.ForeColor = $script:avColorDanger
+$script:avCardStopped.Text.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$script:btnAvStartService = New-ActionButton 'Iniciar servicio' ([System.Drawing.Color]::FromArgb(200, 0, 0)) ([System.Drawing.Color]::White)
+$script:avCardStopped.Buttons.Controls.Add($script:btnAvStartService)
+
+# Vista 3: servicio en marcha
+$script:avRunPanel = New-Object System.Windows.Forms.TableLayoutPanel
+$script:avRunPanel.Dock = 'Fill'
+$script:avRunPanel.ColumnCount = 1
+$script:avRunPanel.RowCount = 3
+$script:avRunPanel.Visible = $false
+[void]$script:avRunPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 55)))
+[void]$script:avRunPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 92)))
+[void]$script:avRunPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 45)))
+$script:avSplit.Panel1.Controls.Add($script:avRunPanel)
+
+$grpAvStatus = New-Object System.Windows.Forms.GroupBox
+$grpAvStatus.Text = 'Estado de Sylred Antivirus'
+$grpAvStatus.Dock = 'Fill'
+$grpAvStatus.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$script:avRunPanel.Controls.Add($grpAvStatus, 0, 0)
+
+$script:avStatusList = New-Object System.Windows.Forms.ListView
+$script:avStatusList.Dock = 'Fill'
+$script:avStatusList.View = 'Details'
+$script:avStatusList.FullRowSelect = $true
+$script:avStatusList.MultiSelect = $false
+$script:avStatusList.HideSelection = $false
+$script:avStatusList.ShowItemToolTips = $true
+$script:avStatusList.ShowGroups = $true
+$script:avStatusList.BorderStyle = 'FixedSingle'
+$script:avStatusList.Font = $script:uiFont
+[void]$script:avStatusList.Columns.Add('Comprobación', 190)
+[void]$script:avStatusList.Columns.Add('Resultado', 400)
+$grpAvStatus.Controls.Add($script:avStatusList)
+
+$script:avGroupState  = New-Object System.Windows.Forms.ListViewGroup('estado', 'Estado')
+$script:avGroupIssues = New-Object System.Windows.Forms.ListViewGroup('avisos', 'Avisos de Sylred')
+[void]$script:avStatusList.Groups.Add($script:avGroupState)
+[void]$script:avStatusList.Groups.Add($script:avGroupIssues)
+
+# Filas fijas del estado: se actualizan en su sitio para que la lista no parpadee.
+$script:avRows = [ordered]@{}
+foreach ($fila in @(
+        @('level', 'Protección'), @('version', 'Versión de Sylred'), @('engine', 'Motor ClamAV'),
+        @('daily', 'Firmas de virus'), @('lastupdate', 'Última actualización'), @('threats', 'Amenazas'),
+        @('resident', 'Protección residente'), @('lastscan', 'Último análisis'), @('quarantine', 'Cuarentena'))) {
+    $item = New-Object System.Windows.Forms.ListViewItem($fila[1])
+    $item.UseItemStyleForSubItems = $false
+    [void]$item.SubItems.Add($script:SylredNoData)
+    $item.Group = $script:avGroupState
+    [void]$script:avStatusList.Items.Add($item)
+    $script:avRows[$fila[0]] = $item
+}
+$script:avIssueSig = $null
+
+$grpAvScan = New-Object System.Windows.Forms.GroupBox
+$grpAvScan.Text = 'Análisis en curso'
+$grpAvScan.Dock = 'Fill'
+$grpAvScan.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 6)
+$script:avRunPanel.Controls.Add($grpAvScan, 0, 1)
+
+$avScanLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$avScanLayout.Dock = 'Fill'
+$avScanLayout.ColumnCount = 1
+$avScanLayout.RowCount = 3
+[void]$avScanLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 22)))
+[void]$avScanLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 20)))
+[void]$avScanLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$grpAvScan.Controls.Add($avScanLayout)
+
+$script:avScanBar = New-Object System.Windows.Forms.ProgressBar
+$script:avScanBar.Dock = 'Fill'
+$script:avScanBar.Style = 'Blocks'
+$script:avScanBar.MarqueeAnimationSpeed = 30
+$script:avScanBar.Minimum = 0
+$script:avScanBar.Maximum = 100
+$avScanLayout.Controls.Add($script:avScanBar, 0, 0)
+
+$script:lblAvScan = New-Object System.Windows.Forms.Label
+$script:lblAvScan.Dock = 'Fill'
+$script:lblAvScan.TextAlign = 'MiddleLeft'
+$script:lblAvScan.AutoEllipsis = $true
+$script:lblAvScan.Text = 'No hay ningún análisis en curso.'
+$avScanLayout.Controls.Add($script:lblAvScan, 0, 1)
+
+$script:lblAvScanFile = New-Object System.Windows.Forms.Label
+$script:lblAvScanFile.Dock = 'Fill'
+$script:lblAvScanFile.TextAlign = 'MiddleLeft'
+$script:lblAvScanFile.AutoEllipsis = $true
+$script:lblAvScanFile.UseMnemonic = $false
+$script:lblAvScanFile.ForeColor = $script:avColorGray
+$avScanLayout.Controls.Add($script:lblAvScanFile, 0, 2)
+
+$script:grpAvThreats = New-Object System.Windows.Forms.GroupBox
+$script:grpAvThreats.Text = 'Amenazas pendientes'
+$script:grpAvThreats.Dock = 'Fill'
+$script:grpAvThreats.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$script:avRunPanel.Controls.Add($script:grpAvThreats, 0, 2)
+
+$avThreatLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$avThreatLayout.Dock = 'Fill'
+$avThreatLayout.ColumnCount = 1
+$avThreatLayout.RowCount = 2
+[void]$avThreatLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$avThreatLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 42)))
+$script:grpAvThreats.Controls.Add($avThreatLayout)
+
+$script:avThreatList = New-Object System.Windows.Forms.ListView
+$script:avThreatList.Dock = 'Fill'
+$script:avThreatList.View = 'Details'
+$script:avThreatList.FullRowSelect = $true
+$script:avThreatList.MultiSelect = $false
+$script:avThreatList.HideSelection = $false
+$script:avThreatList.ShowItemToolTips = $true
+$script:avThreatList.BorderStyle = 'FixedSingle'
+$script:avThreatList.Font = $script:uiFont
+[void]$script:avThreatList.Columns.Add('Detectada', 110)
+[void]$script:avThreatList.Columns.Add('Amenaza', 190)
+[void]$script:avThreatList.Columns.Add('Archivo', 260)
+[void]$script:avThreatList.Columns.Add('Origen', 80)
+$avThreatLayout.Controls.Add($script:avThreatList, 0, 0)
+
+$avThreatButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$avThreatButtons.Dock = 'Fill'
+$avThreatButtons.WrapContents = $false
+$avThreatButtons.FlowDirection = 'LeftToRight'
+$avThreatLayout.Controls.Add($avThreatButtons, 0, 1)
+
+$script:btnAvQuarantine = New-ActionButton 'Poner en cuarentena'
+$script:btnAvQuarantine.Enabled = $false
+$avThreatButtons.Controls.Add($script:btnAvQuarantine)
+$script:btnAvManage = New-ActionButton 'Restaurar, eliminar o ajustes en Sylred...'
+$avThreatButtons.Controls.Add($script:btnAvManage)
+$avTip.SetToolTip($script:btnAvQuarantine, 'Sylred aísla el archivo en su cuarentena cifrada. Se puede restaurar desde Sylred.')
+$avTip.SetToolTip($script:btnAvManage, 'Restaurar, eliminar, ignorar amenazas y cambiar ajustes exige permisos y se hace en Sylred.')
+$script:avThreatSig = $null
+
+# --- Panel derecho: registro
+$grpAvLog = New-Object System.Windows.Forms.GroupBox
+$grpAvLog.Text = 'Registro del antivirus'
+$grpAvLog.Dock = 'Fill'
+$grpAvLog.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$script:avSplit.Panel2.Controls.Add($grpAvLog)
+
+$avLogLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$avLogLayout.Dock = 'Fill'
+$avLogLayout.ColumnCount = 1
+$avLogLayout.RowCount = 2
+[void]$avLogLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
+[void]$avLogLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$grpAvLog.Controls.Add($avLogLayout)
+
+$avLogButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$avLogButtons.Dock = 'Fill'
+$avLogButtons.FlowDirection = 'RightToLeft'
+$avLogButtons.WrapContents = $false
+$avLogLayout.Controls.Add($avLogButtons, 0, 0)
+
+$btnAvSave = New-ActionButton 'Guardar registro'
+$avLogButtons.Controls.Add($btnAvSave)
+$btnAvClear = New-ActionButton 'Limpiar'
+$avLogButtons.Controls.Add($btnAvClear)
+
+$script:avLog = New-LogView
+$avLogLayout.Controls.Add($script:avLog, 0, 1)
+
+# Estado de la pestaña Antivirus
+$script:avLoaded       = $false
+$script:avMode         = ''
+$script:avInstall      = $null
+$script:avService      = $null
+$script:avConnected    = $false
+$script:avLastError    = ''
+$script:avStatus       = $null
+$script:avEngineReady  = $false
+$script:avScanRunning  = $false
+$script:avUpdateRunning = $false
+$script:avPrevScanState = ''
+$script:avPool         = $null
+$script:avPipeJob      = $null
+$script:avActionQueue  = New-Object System.Collections.Generic.List[object]
+$script:avDlJob        = $null
+$script:avDlShared     = $null
+$script:avInstallProc  = $null
+$script:avInstallFile  = $null
+$script:avUpdateUrl    = ''
+
+$script:avTimer = New-Object System.Windows.Forms.Timer
+$script:avTimer.Interval = 2500
+$script:avTimer.add_Tick({ Step-AvMonitor })
+
+$script:avDlTimer = New-Object System.Windows.Forms.Timer
+$script:avDlTimer.Interval = 400
+$script:avDlTimer.add_Tick({ Step-AvDownload })
+
+# ---------------------------------------------------------------------------
+# Funciones de la pestaña Antivirus
+# ---------------------------------------------------------------------------
+
+function Test-AvTabVisible {
+    if (-not $script:form -or -not $script:form.Visible) { return $false }
+    return ((Get-CurrentSubTab) -eq $tabAntivirus)
+}
+
+# Runspaces de trabajo (como máximo 3: consulta del estado, acciones y descarga).
+function Get-AvPool {
+    if (-not $script:avPool) {
+        $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $script:avPool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, 3, $iss, $Host)
+        $script:avPool.Open()
+    }
+    return $script:avPool
+}
+
+function Set-AvRow {
+    param([string]$Key, [string]$Text, $Color)
+    $item = $script:avRows[$Key]
+    if (-not $item) { return }
+    if (-not $Text) { $Text = $script:SylredNoData }
+    if ($null -eq $Color) { $Color = $script:avColorText }
+    if ($Text -eq $script:SylredNoData) { $Color = $script:avColorGray }
+    $sub = $item.SubItems[1]
+    if ($sub.Text -ne $Text) { $sub.Text = $Text; $item.ToolTipText = $Text }
+    if ($sub.ForeColor -ne $Color) { $sub.ForeColor = $Color }
+}
+
+function Set-AvSummary {
+    param([string]$Text, $Color)
+    $script:lblAvResumen.Text = $Text
+    $script:lblAvResumen.ForeColor = $Color
+}
+
+# Muestra la vista que corresponde al estado de la instalación.
+function Set-AvMode {
+    param([string]$Mode)
+    if ($script:avMode -eq $Mode) { return }
+    $anterior = $script:avMode
+    $script:avMode = $Mode
+    $script:avSplit.Panel1.SuspendLayout()
+    try {
+        $script:avCardMissing.Group.Visible = ($Mode -eq 'missing')
+        $script:avCardStopped.Group.Visible = ($Mode -eq 'stopped')
+        $script:avRunPanel.Visible = ($Mode -eq 'running')
+    } finally {
+        $script:avSplit.Panel1.ResumeLayout()
+    }
+    if ($Mode -ne 'running') {
+        $script:avConnected = $false
+        $script:avStatus = $null
+        $script:avEngineReady = $false
+        $script:avScanRunning = $false
+        $script:lnkAvUpdate.Visible = $false
+    }
+    switch ($Mode) {
+        'missing' {
+            Set-AvSummary 'No instalado' $script:avColorGray
+            if ($anterior) { Add-TabLog $script:avLog 'Sylred Antivirus ya no está instalado o le falta el servicio.' 'WARN' }
+        }
+        'stopped' {
+            Set-AvSummary 'Servicio detenido' $script:avColorDanger
+            Add-TabLog $script:avLog 'El servicio de Sylred Antivirus (SylredAV) está detenido.' 'WARN'
+        }
+        'running' {
+            Set-AvSummary 'Conectando...' $script:avColorGray
+            Add-TabLog $script:avLog 'Servicio de Sylred Antivirus en ejecución.' 'OK'
+        }
+    }
+}
+
+# Lee el registro y el estado del servicio (rápido, en la propia ventana).
+function Update-AvLocalState {
+    $script:avInstall = Get-SylredInstallInfo
+    $script:avService = Get-SylredServiceState
+    $svc = $script:avService
+
+    if ($svc.Exists -and $svc.Status -eq 'Running') {
+        Set-AvMode 'running'
+    } elseif ($svc.Exists) {
+        Set-AvMode 'stopped'
+        $lineas = @('El servicio de Sylred Antivirus (SylredAV) está detenido: el equipo no tiene la protección de Sylred hasta que se inicie.')
+        if ($svc.Status -eq 'StartPending') {
+            $lineas = @('El servicio de Sylred Antivirus se está iniciando...')
+        } elseif ($svc.Status -eq 'StopPending') {
+            $lineas = @('El servicio de Sylred Antivirus se está deteniendo...')
+        } elseif ($svc.StartType -eq 'Disabled') {
+            $lineas += ''
+            $lineas += 'El servicio está deshabilitado, así que no se puede iniciar desde aquí. Cambia su tipo de inicio a Automático en la pestaña Servicios o reinstala Sylred Antivirus.'
+        }
+        $script:avCardStopped.Text.Text = ($lineas -join [Environment]::NewLine)
+        $estadosSvc = @{ Stopped = 'Detenido'; StartPending = 'Iniciándose'; StopPending = 'Deteniéndose'; Paused = 'En pausa'; Running = 'En ejecución' }
+        $iniciosSvc = @{ Automatic = 'Automático'; Manual = 'Manual'; Disabled = 'Deshabilitado' }
+        $txtEstadoSvc = $estadosSvc[[string]$svc.Status]
+        if (-not $txtEstadoSvc) { $txtEstadoSvc = [string]$svc.Status }
+        $txtInicioSvc = $iniciosSvc[[string]$svc.StartType]
+        if (-not $txtInicioSvc) { $txtInicioSvc = [string]$svc.StartType }
+        $script:avCardStopped.Status.Text = ('Estado del servicio: {0} · inicio: {1}' -f $txtEstadoSvc, $txtInicioSvc)
+    } else {
+        Set-AvMode 'missing'
+        if ($script:avInstall.Installed) {
+            $script:avCardMissing.Group.Text = 'La instalación de Sylred Antivirus está incompleta (falta el servicio)'
+        } else {
+            $script:avCardMissing.Group.Text = 'Sylred Antivirus no está instalado'
+        }
+    }
+    Update-AvButtons
+}
+
+function Update-AvButtons {
+    $enMarcha = ($script:avMode -eq 'running' -and $script:avConnected)
+    $libre = $enMarcha -and $script:avEngineReady -and -not $script:avScanRunning
+    $script:btnAvQuick.Enabled  = $libre
+    $script:btnAvFull.Enabled   = $libre
+    $script:btnAvFolder.Enabled = $libre
+    $script:btnAvUpdate.Enabled = $enMarcha -and -not $script:avUpdateRunning
+    $script:btnAvStop.Enabled   = $enMarcha -and $script:avScanRunning
+    $exe = ''
+    if ($script:avInstall) { $exe = $script:avInstall.ExePath }
+    $script:btnAvOpen.Enabled   = [bool]$exe
+    $script:btnAvManage.Enabled = [bool]$exe
+    $script:btnAvQuarantine.Enabled = $enMarcha -and ($script:avThreatList.SelectedItems.Count -eq 1)
+
+    $ocupado = [bool]($script:avDlJob -or $script:avInstallProc)
+    $script:btnAvInstall.Enabled = -not $ocupado
+    $script:btnAvCancelDownload.Visible = [bool]$script:avDlJob
+    $svc = $script:avService
+    $script:btnAvStartService.Enabled = [bool]($svc -and $svc.Exists -and $svc.Status -eq 'Stopped' -and $svc.StartType -ne 'Disabled')
+}
+
+# Ciclo de refresco (cada 2,5 s mientras la pestaña está a la vista).
+function Step-AvMonitor {
+    if (-not (Test-AvTabVisible)) {
+        $script:avTimer.Stop()
+        return
+    }
+    if ($script:form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { return }
+    if ($script:avPipeJob) {
+        Complete-AvPipeJob
+        if ($script:avPipeJob) { return }
+    }
+    try {
+        Update-AvLocalState
+    } catch {
+        Write-Diag ('ERROR leyendo el estado de Sylred: ' + $_.Exception.ToString())
+        return
+    }
+    if ($script:avMode -eq 'running') {
+        Start-AvPipeJob
+    } elseif ($script:avActionQueue.Count -gt 0) {
+        foreach ($accion in $script:avActionQueue) {
+            Add-TabLog $script:avLog ('{0}: no se ha enviado porque el servicio no está en ejecución.' -f $accion.Label) 'WARN'
+        }
+        $script:avActionQueue.Clear()
+    }
+}
+
+function Start-AvMonitor {
+    if (-not $script:avLoaded) {
+        $script:avLoaded = $true
+        Add-TabLog $script:avLog 'Pestaña Antivirus: muestra el estado de Sylred Antivirus si está instalado. WinTaller no instala motores ni toca Microsoft Defender.'
+        Add-TabLog $script:avLog 'Restaurar o eliminar archivos de la cuarentena y cambiar ajustes se hace desde la propia interfaz de Sylred.'
+        Remove-AvLeftoverInstallers
+    }
+    Step-AvMonitor
+    if (Test-AvTabVisible) { $script:avTimer.Start() }
+}
+
+# Pone en cola una orden para el servicio y la envía en cuanto se pueda.
+function Invoke-AvAction {
+    param([hashtable]$Request, [string]$Label)
+    $script:avActionQueue.Add([pscustomobject]@{ Request = $Request; Label = $Label })
+    Add-TabLog $script:avLog ('{0}: enviando la orden a Sylred...' -f $Label) 'STEP'
+    if (-not $script:avPipeJob) { Step-AvMonitor }
+}
+
+function Start-AvPipeJob {
+    if ($script:avPipeJob) { return }
+    $acciones = @($script:avActionQueue.ToArray())
+    $script:avActionQueue.Clear()
+    $peticiones = New-Object System.Collections.Generic.List[object]
+    foreach ($a in $acciones) { $peticiones.Add($a.Request) }
+    $peticiones.Add((New-SylredRequest 'status'))
+    $peticiones.Add((New-SylredRequest 'threats.list' @{ active_only = $true }))
+    $ps = $null
+    try {
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.RunspacePool = Get-AvPool
+        [void]$ps.AddScript($script:SylredPipeWorker)
+        [void]$ps.AddParameter('Requests', $peticiones.ToArray())
+        [void]$ps.AddParameter('PipeName', $script:SylredPipeName)
+        [void]$ps.AddParameter('ConnectMs', 2500)
+        [void]$ps.AddParameter('IoMs', 10000)
+        [void]$ps.AddParameter('MaxBytes', 16MB)
+        $handle = $ps.BeginInvoke()
+        $script:avPipeJob = [pscustomobject]@{ PS = $ps; Handle = $handle; Started = (Get-Date); Actions = $acciones }
+    } catch {
+        if ($ps) { try { $ps.Dispose() } catch { } }
+        Add-TabLog $script:avLog ('No se pudo consultar a Sylred: {0}' -f $_.Exception.Message) 'ERROR'
+        Write-Diag ('ERROR iniciando la consulta a Sylred: ' + $_.Exception.ToString())
+    }
+}
+
+function Complete-AvPipeJob {
+    $job = $script:avPipeJob
+    if (-not $job) { return }
+    if (-not $job.Handle.IsCompleted) {
+        if (((Get-Date) - $job.Started).TotalSeconds -gt 40) {
+            try { [void]$job.PS.BeginStop($null, $null) } catch { }
+            $script:avPipeJob = $null
+            Add-TabLog $script:avLog 'Sylred no responde: se abandona la consulta y se reintentará.' 'WARN'
+        }
+        return
+    }
+    $script:avPipeJob = $null
+    $resultado = $null
+    try {
+        $salida = $job.PS.EndInvoke($job.Handle)
+        if ($salida -and $salida.Count -gt 0) { $resultado = $salida[$salida.Count - 1] }
+    } catch {
+        Write-Diag ('ERROR en la consulta a Sylred: ' + $_.Exception.ToString())
+    } finally {
+        try { $job.PS.Dispose() } catch { }
+    }
+    # Si mientras tanto el servicio se ha detenido, la respuesta ya no vale.
+    if ($script:avMode -ne 'running') { return }
+    Update-AvFromResult $resultado $job.Actions
+}
+
+function Update-AvFromResult {
+    param($Result, [object[]]$Actions)
+    $conectado = $false
+    $motivoError = 'sin respuesta del servicio'
+    $respuestas = @()
+    if ($Result) {
+        $conectado = [bool]$Result.Connected
+        $motivoError = [string]$Result.Error
+        $respuestas = @($Result.Responses)
+    }
+    if ($motivoError -eq 'nopipe') { $motivoError = 'la tubería \\.\pipe\SylredAV no está disponible (el servicio puede estar arrancando)' }
+
+    # Respuestas a las órdenes del usuario (van primero, en el mismo orden).
+    for ($i = 0; $i -lt $Actions.Count; $i++) {
+        $accion = $Actions[$i]
+        if ($i -ge $respuestas.Count) {
+            Add-TabLog $script:avLog ('{0}: no se ha podido enviar ({1}).' -f $accion.Label, $motivoError) 'ERROR'
+            continue
+        }
+        Show-AvActionResult $accion (ConvertTo-SylredReply $respuestas[$i].Raw)
+    }
+
+    $estado = $null
+    $amenazas = $null
+    for ($i = $Actions.Count; $i -lt $respuestas.Count; $i++) {
+        $resp = ConvertTo-SylredReply $respuestas[$i].Raw
+        switch ($respuestas[$i].Cmd) {
+            'status'       { if ($resp.Ok) { $estado = $resp } else { $motivoError = $resp.Error } }
+            'threats.list' { if ($resp.Ok) { $amenazas = $resp.Data } }
+        }
+    }
+
+    if (-not $conectado -or -not $estado) {
+        $script:avConnected = $false
+        $script:avEngineReady = $false
+        Set-AvSummary 'Sin conexión con el servicio' $script:avColorWarn
+        if ($script:avLastError -ne $motivoError) {
+            $script:avLastError = $motivoError
+            Add-TabLog $script:avLog ('No se puede consultar a Sylred: {0}.' -f $motivoError) 'WARN'
+        }
+        Update-AvButtons
+        return
+    }
+    if (-not $script:avConnected) { Add-TabLog $script:avLog 'Conectado con el servicio de Sylred Antivirus.' 'OK' }
+    $script:avConnected = $true
+    $script:avLastError = ''
+    if (-not (Test-AvObject $estado.Data)) {
+        Set-AvSummary $script:SylredNoData $script:avColorGray
+        Update-AvButtons
+        return
+    }
+    $script:avStatus = $estado.Data
+    Update-AvStatusView $estado.Data
+    Update-AvScanView (Get-AvField $estado.Data 'scan')
+    if ($null -ne $amenazas) { Update-AvThreatView $amenazas }
+    Update-AvButtons
+}
+
+function Show-AvActionResult {
+    param($Action, $Reply)
+    if (-not $Reply.Ok) {
+        $texto = ('{0}: Sylred lo ha rechazado: {1}' -f $Action.Label, $Reply.Error)
+        if ($Reply.Code -eq 'access_denied') {
+            $texto = ('{0}: Sylred exige permisos de administrador para esta acción. Usa "Abrir Sylred Antivirus".' -f $Action.Label)
+        }
+        Add-TabLog $script:avLog $texto 'WARN'
+        return
+    }
+    $datos = $Reply.Data
+    switch ([string]$Action.Request.cmd) {
+        'scan.start' { Add-TabLog $script:avLog ('{0}: análisis iniciado.' -f $Action.Label) 'OK' }
+        'scan.cancel' {
+            if ($datos -eq $true) { Add-TabLog $script:avLog 'Análisis detenido.' 'OK' }
+            else { Add-TabLog $script:avLog 'No había ningún análisis en curso.' }
+        }
+        'update.run' {
+            if ($datos -eq $true) { Add-TabLog $script:avLog 'Actualización de firmas iniciada.' 'OK' }
+            else { Add-TabLog $script:avLog 'Sylred no ha iniciado la actualización (puede que ya haya una en curso).' 'WARN' }
+        }
+        'threats.quarantine' { Add-TabLog $script:avLog ('{0}: el archivo está ahora en la cuarentena de Sylred.' -f $Action.Label) 'OK' }
+        default { Add-TabLog $script:avLog ('{0}: hecho.' -f $Action.Label) 'OK' }
+    }
+}
+
+function Update-AvStatusView {
+    param($Data)
+    # Protección general
+    $nivel = Get-AvString $Data 'protection.level' 20
+    switch ($nivel) {
+        'protected' { Set-AvRow 'level' 'Protegido' $script:avColorOk; Set-AvSummary 'Protegido' $script:avColorOk }
+        'warning'   { Set-AvRow 'level' 'Necesita atención' $script:avColorWarn; Set-AvSummary 'Necesita atención' $script:avColorWarn }
+        'danger'    { Set-AvRow 'level' 'En peligro' $script:avColorDanger; Set-AvSummary 'En peligro' $script:avColorDanger }
+        default     { Set-AvRow 'level' $script:SylredNoData $null; Set-AvSummary 'Estado desconocido' $script:avColorGray }
+    }
+
+    Set-AvRow 'version' (Get-AvString $Data 'version' 40) $null
+
+    # Motor
+    $estadoMotor = Get-AvString $Data 'engine.state' 30
+    $script:avEngineReady = ($estadoMotor -eq 'running')
+    $textoMotor = $script:SylredNoData
+    $colorMotor = $script:avColorDanger
+    switch ($estadoMotor) {
+        'running'     { $textoMotor = 'En marcha'; $colorMotor = $script:avColorOk }
+        'loading'     { $textoMotor = 'Cargando las firmas...'; $colorMotor = $script:avColorWarn }
+        'no_database' { $textoMotor = 'Sin firmas de virus' }
+        'error'       { $textoMotor = 'Error en el motor' }
+        'stopped'     { $textoMotor = 'Detenido' }
+        default       { if ($estadoMotor) { $textoMotor = $estadoMotor; $colorMotor = $script:avColorWarn } }
+    }
+    $versionMotor = Get-AvString $Data 'engine.version' 80
+    if ($versionMotor -and $textoMotor -ne $script:SylredNoData) { $textoMotor = '{0} · {1}' -f $textoMotor, $versionMotor }
+    Set-AvRow 'engine' $textoMotor $colorMotor
+
+    # Firmas
+    $partes = @()
+    $verFirmas = Get-AvNumber $Data 'databases.daily.version'
+    if ($null -ne $verFirmas) { $partes += ('daily {0}' -f [long]$verFirmas) }
+    $creadas = Get-AvField $Data 'databases.daily.built'
+    if ($null -ne $creadas) {
+        $f = Format-AvDate $creadas
+        if ($f -ne $script:SylredNoData) { $partes += ('creadas el {0}' -f $f) }
+    }
+    $edad = Get-AvNumber $Data 'signatures_age_hours'
+    $colorFirmas = $null
+    if ($null -ne $edad -and $edad -ge 0) {
+        $partes += ('hace {0:N0} h' -f $edad)
+        $limite = Get-AvNumber $Data 'outdated_after_hours'
+        if ($null -eq $limite) { $limite = 48 }
+        if ($edad -gt $limite) { $colorFirmas = $script:avColorWarn }
+    }
+    if ($partes.Count -gt 0) { Set-AvRow 'daily' ($partes -join ' · ') $colorFirmas } else { Set-AvRow 'daily' $script:SylredNoData $null }
+
+    # Última actualización
+    $actualizando = Get-AvBool $Data 'update_running'
+    $fin = Get-AvField $Data 'last_update.finished'
+    $textoAct = $script:SylredNoData
+    if ($null -ne $fin) { $textoAct = Format-AvDate $fin }
+    elseif ($null -eq (Get-AvField $Data 'last_update') -and $null -ne (Get-AvField $Data 'version')) { $textoAct = 'Ninguna todavía' }
+    if ($actualizando -eq $true) { $textoAct = 'Actualizando ahora... (última: {0})' -f $textoAct }
+    Set-AvRow 'lastupdate' $textoAct $null
+    if ($script:avUpdateRunning -and $actualizando -eq $false) { Add-TabLog $script:avLog 'La actualización de firmas de Sylred ha terminado.' 'OK' }
+    $script:avUpdateRunning = ($actualizando -eq $true)
+
+    # Amenazas
+    $activas = Get-AvNumber $Data 'threats.active'
+    $total = Get-AvNumber $Data 'threats.total'
+    if ($null -ne $activas) {
+        $color = $script:avColorOk
+        if ($activas -gt 0) { $color = $script:avColorDanger }
+        $texto = '{0} activa(s)' -f (Format-AvCount $activas)
+        if ($null -ne $total) { $texto += (' · {0} en total' -f (Format-AvCount $total)) }
+        Set-AvRow 'threats' $texto $color
+    } else {
+        Set-AvRow 'threats' $script:SylredNoData $null
+    }
+
+    # Protección residente
+    $residente = Get-AvBool $Data 'resident.running'
+    if ($residente -eq $true) {
+        $analizados = Get-AvNumber $Data 'resident.files_scanned'
+        $texto = 'Activa'
+        if ($null -ne $analizados) { $texto += (' · {0} archivos analizados' -f (Format-AvCount $analizados)) }
+        Set-AvRow 'resident' $texto $script:avColorOk
+    } elseif ($residente -eq $false) {
+        Set-AvRow 'resident' 'Desactivada' $script:avColorWarn
+    } else {
+        Set-AvRow 'resident' $script:SylredNoData $null
+    }
+
+    # Último análisis
+    $ultimo = Get-AvField $Data 'last_scan'
+    if (Test-AvObject $ultimo) {
+        $tipos = @{ quick = 'Rápido'; full = 'Completo'; custom = 'Personalizado'; drive = 'Unidad' }
+        $estados = @{ completed = 'terminado'; cancelled = 'cancelado'; failed = 'fallido'; running = 'en curso' }
+        $tipo = Get-AvString $ultimo 'kind' 20
+        $est = Get-AvString $ultimo 'status' 20
+        $txtTipo = $tipos[[string]$tipo]
+        if (-not $txtTipo) { $txtTipo = 'Análisis' }
+        $txtEst = $estados[[string]$est]
+        if (-not $txtEst) { $txtEst = $script:SylredNoData }
+        $texto = '{0}, {1} el {2} · {3} archivos · {4} amenazas' -f $txtTipo, $txtEst, (Format-AvDate (Get-AvField $ultimo 'finished')),
+            (Format-AvCount (Get-AvNumber $ultimo 'files')), (Format-AvCount (Get-AvNumber $ultimo 'threats'))
+        $color = $null
+        $nAmenazas = Get-AvNumber $ultimo 'threats'
+        if ($null -ne $nAmenazas -and $nAmenazas -gt 0) { $color = $script:avColorDanger }
+        Set-AvRow 'lastscan' $texto $color
+    } elseif ($null -eq $ultimo -and $null -ne (Get-AvField $Data 'version')) {
+        Set-AvRow 'lastscan' 'Ninguno todavía' $null
+    } else {
+        Set-AvRow 'lastscan' $script:SylredNoData $null
+    }
+
+    $cuarentena = Get-AvNumber $Data 'quarantine_count'
+    if ($null -ne $cuarentena) { Set-AvRow 'quarantine' ('{0} elemento(s)' -f (Format-AvCount $cuarentena)) $null } else { Set-AvRow 'quarantine' $script:SylredNoData $null }
+
+    # Avisos (protection.issues)
+    $avisos = @()
+    $lista = Get-AvField $Data 'protection.issues'
+    if ($lista -is [array]) {
+        foreach ($a in $lista) {
+            if ($a -is [string]) { $avisos += (ConvertTo-AvCleanText $a 200) }
+        }
+    }
+    $firma = ($avisos -join "`n")
+    if ($null -eq $lista) { $firma = '<sin dato>' }
+    if ($firma -ne $script:avIssueSig) {
+        $script:avIssueSig = $firma
+        $script:avStatusList.BeginUpdate()
+        try {
+            foreach ($viejo in @($script:avStatusList.Items | Where-Object { $_.Group -eq $script:avGroupIssues })) { $script:avStatusList.Items.Remove($viejo) }
+            if ($null -eq $lista) { $avisos = @($script:SylredNoData) }
+            elseif ($avisos.Count -eq 0) { $avisos = @('Sin avisos') }
+            foreach ($a in $avisos) {
+                $item = New-Object System.Windows.Forms.ListViewItem('Aviso')
+                $item.UseItemStyleForSubItems = $false
+                [void]$item.SubItems.Add($a)
+                $item.ToolTipText = $a
+                if ($a -eq 'Sin avisos') { $item.SubItems[1].ForeColor = $script:avColorOk }
+                elseif ($a -eq $script:SylredNoData) { $item.SubItems[1].ForeColor = $script:avColorGray }
+                else { $item.SubItems[1].ForeColor = $script:avColorWarn }
+                $item.Group = $script:avGroupIssues
+                [void]$script:avStatusList.Items.Add($item)
+            }
+        } finally {
+            $script:avStatusList.EndUpdate()
+        }
+    }
+
+    # Versión nueva de Sylred (solo enlaces de las publicaciones oficiales)
+    $nueva = Get-AvBool $Data 'versions.app_outdated'
+    $url = Get-AvString $Data 'versions.app_url' 300
+    $ultimaVersion = Get-AvString $Data 'versions.app_latest' 40
+    if ($nueva -eq $true) {
+        $texto = 'Hay una versión nueva de Sylred Antivirus'
+        if ($ultimaVersion) { $texto += (' ({0})' -f $ultimaVersion) }
+        if (Test-SylredUrl $url) {
+            $script:avUpdateUrl = $url
+            $texto += '. Pulsa aquí para abrir la página de descarga.'
+            $script:lnkAvUpdate.Text = $texto
+            $script:lnkAvUpdate.LinkArea = New-Object System.Windows.Forms.LinkArea(0, $texto.Length)
+        } else {
+            $script:avUpdateUrl = ''
+            $texto += '. Actualízala desde la propia interfaz de Sylred.'
+            $script:lnkAvUpdate.Text = $texto
+            $script:lnkAvUpdate.LinkArea = New-Object System.Windows.Forms.LinkArea(0, 0)
+        }
+        $script:lnkAvUpdate.Visible = $true
+    } else {
+        $script:lnkAvUpdate.Visible = $false
+        $script:avUpdateUrl = ''
+    }
+}
+
+function Update-AvScanView {
+    param($Scan)
+    $estado = $null
+    if (Test-AvObject $Scan) { $estado = Get-AvString $Scan 'state' 20 }
+    $enCurso = ($estado -eq 'running')
+
+    if ($script:avPrevScanState -eq 'running' -and -not $enCurso) {
+        $fin = @{ completed = 'terminado'; cancelled = 'cancelado'; failed = 'fallido' }[[string]$estado]
+        if (-not $fin) { $fin = 'terminado' }
+        $nAmenazas = $null
+        if (Test-AvObject $Scan) { $nAmenazas = Get-AvNumber $Scan 'threats' }
+        $tipoLog = 'OK'
+        if ($estado -eq 'failed') { $tipoLog = 'ERROR' }
+        if ($null -ne $nAmenazas -and $nAmenazas -gt 0) { $tipoLog = 'ERROR' }
+        $texto = 'Análisis de Sylred {0}' -f $fin
+        if (Test-AvObject $Scan) {
+            $texto += (': {0} archivos, {1} amenaza(s).' -f (Format-AvCount (Get-AvNumber $Scan 'files')), (Format-AvCount $nAmenazas))
+        }
+        Add-TabLog $script:avLog $texto $tipoLog
+        if ($null -ne $nAmenazas -and $nAmenazas -gt 0) { Add-TabLog $script:avLog 'Revisa la lista "Amenazas pendientes".' 'WARN' }
+    }
+    $script:avPrevScanState = [string]$estado
+    $script:avScanRunning = $enCurso
+
+    if (-not $enCurso) {
+        if ($script:avScanBar.Style -ne 'Blocks') { $script:avScanBar.Style = 'Blocks' }
+        $script:avScanBar.Value = 0
+        $script:lblAvScan.Text = 'No hay ningún análisis en curso.'
+        $script:lblAvScanFile.Text = ''
+        return
+    }
+
+    $progreso = Get-AvNumber $Scan 'progress'
+    $partes = @()
+    if ($null -ne $progreso -and $progreso -ge 0 -and $progreso -le 1) {
+        if ($script:avScanBar.Style -ne 'Blocks') { $script:avScanBar.Style = 'Blocks' }
+        $valor = [int][math]::Round($progreso * 100)
+        $script:avScanBar.Value = [math]::Max(0, [math]::Min(100, $valor))
+        $partes += ('{0} %' -f $valor)
+    } else {
+        if ($script:avScanBar.Style -ne 'Marquee') { $script:avScanBar.Style = 'Marquee' }
+        $partes += 'calculando'
+    }
+    $partes += ('{0} archivos' -f (Format-AvCount (Get-AvNumber $Scan 'files')))
+    $partes += ('{0} amenazas' -f (Format-AvCount (Get-AvNumber $Scan 'threats')))
+    $partes += (Format-AvDuration (Get-AvField $Scan 'elapsed'))
+    $script:lblAvScan.Text = ('En curso: {0}' -f ($partes -join ' · '))
+    $actual = Get-AvString $Scan 'current' 400
+    if (-not $actual) { $actual = Get-AvString $Scan 'message' 200 }
+    if ($actual) { $script:lblAvScanFile.Text = $actual } else { $script:lblAvScanFile.Text = '' }
+}
+
+function Update-AvThreatView {
+    param($List)
+    $filas = @()
+    $valida = ($List -is [array])
+    if ($valida) {
+        foreach ($t in $List) {
+            if (-not (Test-AvObject $t)) { continue }
+            $id = Get-AvNumber $t 'id'
+            if ($null -eq $id -or $id -lt 0 -or $id -ne [math]::Floor($id) -or $id -gt [int]::MaxValue) { continue }
+            $origenes = @{ scan = 'Análisis'; resident = 'Residente'; usb = 'USB' }
+            $origen = Get-AvString $t 'source' 30
+            $txtOrigen = $origenes[[string]$origen]
+            if (-not $txtOrigen) { if ($origen) { $txtOrigen = $origen } else { $txtOrigen = $script:SylredNoData } }
+            $firmaVirus = Get-AvString $t 'signature' 150
+            if (-not $firmaVirus) { $firmaVirus = $script:SylredNoData }
+            $ruta = Get-AvString $t 'path' 600
+            if (-not $ruta) { $ruta = $script:SylredNoData }
+            $filas += [pscustomobject]@{
+                Id = [int]$id; Date = (Format-AvDate (Get-AvField $t 'detected')); Signature = $firmaVirus
+                Path = $ruta; Source = $txtOrigen; Status = [string](Get-AvString $t 'status' 30)
+            }
+        }
+    }
+    $firma = (($filas | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Status, $_.Path }) -join "`n")
+    if (-not $valida) { $firma = '<sin dato>' }
+    if ($firma -eq $script:avThreatSig) { return }
+    $script:avThreatSig = $firma
+
+    $seleccion = $null
+    if ($script:avThreatList.SelectedItems.Count -eq 1) { $seleccion = $script:avThreatList.SelectedItems[0].Tag }
+    $script:avThreatList.BeginUpdate()
+    try {
+        $script:avThreatList.Items.Clear()
+        foreach ($f in $filas) {
+            $item = New-Object System.Windows.Forms.ListViewItem($f.Date)
+            [void]$item.SubItems.Add($f.Signature)
+            [void]$item.SubItems.Add($f.Path)
+            [void]$item.SubItems.Add($f.Source)
+            $item.Tag = $f.Id
+            $item.ToolTipText = ('{0}{1}{2}' -f $f.Signature, [Environment]::NewLine, $f.Path)
+            $item.ForeColor = $script:avColorDanger
+            [void]$script:avThreatList.Items.Add($item)
+            if ($null -ne $seleccion -and $f.Id -eq $seleccion) { $item.Selected = $true }
+        }
+    } finally {
+        $script:avThreatList.EndUpdate()
+    }
+    if ($valida) {
+        $script:grpAvThreats.Text = ('Amenazas pendientes ({0})' -f $filas.Count)
+    } else {
+        $script:grpAvThreats.Text = ('Amenazas pendientes ({0})' -f $script:SylredNoData)
+    }
+}
+
+function Start-AvScan {
+    param([ValidateSet('quick', 'full')][string]$Kind)
+    if ($Kind -eq 'full' -and -not $UiSmokeTest) {
+        $r = [System.Windows.Forms.MessageBox]::Show(
+            "Sylred analizará todos los archivos de los discos fijos.`n`nPuede tardar varias horas y el equipo irá más lento mientras tanto. El análisis lo hace el servicio de Sylred: puedes cerrar WinTaller y seguirá en marcha.`n`n¿Empezar el análisis completo?",
+            "$script:AppName - análisis completo", 'YesNo', 'Question')
+        if ($r -ne 'Yes') { return }
+    }
+    $etiqueta = 'Análisis rápido'
+    if ($Kind -eq 'full') { $etiqueta = 'Análisis completo' }
+    Invoke-AvAction (New-SylredRequest 'scan.start' @{ kind = $Kind }) $etiqueta
+}
+
+function Start-AvFolderScan {
+    $dialogo = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialogo.Description = 'Elige la carpeta o la unidad local que quieres que analice Sylred Antivirus.'
+    $dialogo.ShowNewFolderButton = $false
+    if ($dialogo.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $ruta = ConvertTo-SylredDirectory $dialogo.SelectedPath
+    $motivo = ''
+    if (-not $ruta) {
+        $motivo = 'La ruta elegida no es una carpeta local válida (debe empezar por una letra de unidad, como C:\).'
+    } else {
+        try {
+            $unidad = New-Object System.IO.DriveInfo($ruta.Substring(0, 1))
+            if ($unidad.DriveType -eq [System.IO.DriveType]::Network) {
+                $motivo = 'Sylred solo analiza unidades locales: el servicio no tiene acceso a las unidades de red.'
+            }
+        } catch { }
+    }
+    if ($motivo) {
+        [void][System.Windows.Forms.MessageBox]::Show($motivo, "$script:AppName - antivirus", 'OK', 'Warning')
+        return
+    }
+    $tipo = 'custom'
+    if ($ruta -match '^[A-Za-z]:\\$') { $tipo = 'drive' }
+    Invoke-AvAction (New-SylredRequest 'scan.start' @{ kind = $tipo; paths = [string[]]@($ruta) }) ('Análisis de {0}' -f $ruta)
+}
+
+function Start-AvQuarantine {
+    if ($script:avThreatList.SelectedItems.Count -ne 1) { return }
+    $item = $script:avThreatList.SelectedItems[0]
+    $id = $item.Tag
+    if (-not ($id -is [int])) { return }
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        ("Sylred moverá este archivo a su cuarentena cifrada:`n`n{0}`n{1}`n`nSe podrá restaurar desde la interfaz de Sylred si fuera un falso positivo. ¿Continuar?" -f $item.SubItems[1].Text, $item.SubItems[2].Text),
+        "$script:AppName - cuarentena", 'YesNo', 'Warning')
+    if ($r -ne 'Yes') { return }
+    Invoke-AvAction (New-SylredRequest 'threats.quarantine' @{ id = $id }) ('Cuarentena de {0}' -f $item.SubItems[1].Text)
+}
+
+function Open-AvSylred {
+    $info = Get-SylredInstallInfo
+    $script:avInstall = $info
+    if (-not $info.ExePath -or -not (Test-Path -LiteralPath $info.ExePath -PathType Leaf)) {
+        [void][System.Windows.Forms.MessageBox]::Show(
+            ('No se encuentra {0} en la carpeta de instalación de Sylred Antivirus.' -f $script:SylredExeName),
+            "$script:AppName - antivirus", 'OK', 'Warning')
+        Update-AvButtons
+        return
+    }
+    try {
+        # Se abre con la sesión normal del usuario (sin elevar), como cualquier programa.
+        Open-AsDesktopUser $info.ExePath
+        Add-TabLog $script:avLog 'Abriendo Sylred Antivirus...'
+    } catch {
+        Add-TabLog $script:avLog ('No se pudo abrir Sylred Antivirus: {0}' -f $_.Exception.Message) 'ERROR'
+    }
+}
+
+function Open-AvUrl {
+    param([string]$Url)
+    if (-not (Test-SylredUrl $Url)) {
+        Add-TabLog $script:avLog 'Enlace no permitido: solo se abren las publicaciones oficiales de Sylred Antivirus en GitHub.' 'WARN'
+        return
+    }
+    try { Open-AsDesktopUser $Url } catch {
+        Add-TabLog $script:avLog ('No se pudo abrir el enlace: {0}' -f $_.Exception.Message) 'ERROR'
+    }
+}
+
+function Start-AvService {
+    if (-not (Assert-Admin)) { return }
+    $svc = $null
+    try {
+        $svc = Get-Service -Name $script:SylredServiceName -ErrorAction Stop
+        if ([string]$svc.StartType -eq 'Disabled') {
+            Add-TabLog $script:avLog 'El servicio SylredAV está deshabilitado y no se puede iniciar.' 'WARN'
+            return
+        }
+        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) { return }
+        # Start() no espera a que termine de arrancar: la ventana sigue respondiendo
+        # y el refresco de la pestaña muestra cuándo está en marcha.
+        $svc.Start()
+        Add-TabLog $script:avLog 'Iniciando el servicio SylredAV...' 'STEP'
+    } catch {
+        Add-TabLog $script:avLog ('No se pudo iniciar el servicio SylredAV: {0}' -f $_.Exception.Message) 'ERROR'
+    } finally {
+        if ($svc) { try { $svc.Dispose() } catch { } }
+    }
+    Update-AvLocalState
+}
+
+# --- Descarga e instalación ---------------------------------------------------
+
+function Start-AvInstall {
+    if ($script:avDlJob -or $script:avInstallProc) { return }
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        ("Se descargará la última versión de Sylred Antivirus desde su página oficial en GitHub y se comprobará su SHA-256.`n`n" +
+         "  •  Necesita unos 2 GB de memoria RAM.`n" +
+         "  •  El instalador no está firmado: Windows SmartScreen puede avisar. Elige 'Más información' y 'Ejecutar de todas formas'.`n" +
+         "  •  No desactiva Microsoft Defender.`n`n¿Descargar ahora?"),
+        "$script:AppName - instalar Sylred Antivirus", 'YesNo', 'Question')
+    if ($r -ne 'Yes') { return }
+
+    $dir = $null
+    try { $dir = Get-WorkDir } catch {
+        Add-TabLog $script:avLog ('No se puede descargar: {0}' -f $_.Exception.Message) 'ERROR'
+        return
+    }
+    $script:avDlShared = [hashtable]::Synchronized(@{ Stage = 'Preparando la descarga...'; Bytes = [long]0; Total = [long]-1; Cancel = $false })
+    $ps = $null
+    try {
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.RunspacePool = Get-AvPool
+        [void]$ps.AddScript($script:SylredDownloadWorker)
+        [void]$ps.AddParameter('ApiUrl', $script:SylredApiLatest)
+        [void]$ps.AddParameter('DownloadBase', $script:SylredDownloadBase)
+        [void]$ps.AddParameter('DestDir', $dir)
+        [void]$ps.AddParameter('Shared', $script:avDlShared)
+        $handle = $ps.BeginInvoke()
+        $script:avDlJob = [pscustomobject]@{ PS = $ps; Handle = $handle }
+    } catch {
+        if ($ps) { try { $ps.Dispose() } catch { } }
+        Add-TabLog $script:avLog ('No se pudo iniciar la descarga: {0}' -f $_.Exception.Message) 'ERROR'
+        return
+    }
+    Add-TabLog $script:avLog 'Descargando Sylred Antivirus desde GitHub...' 'STEP'
+    $script:avCardMissing.Bar.Style = 'Marquee'
+    $script:avCardMissing.Bar.Visible = $true
+    $script:avCardMissing.Status.Text = $script:avDlShared.Stage
+    Update-AvButtons
+    $script:avDlTimer.Start()
+}
+
+function Stop-AvDownload {
+    if ($script:avDlShared) { $script:avDlShared.Cancel = $true }
+    $script:avCardMissing.Status.Text = 'Cancelando la descarga...'
+}
+
+function Step-AvDownload {
+    $job = $script:avDlJob
+    if ($job) {
+        $s = $script:avDlShared
+        $barra = $script:avCardMissing.Bar
+        $total = [long]$s.Total
+        $bytes = [long]$s.Bytes
+        if ($total -gt 0 -and $bytes -gt 0) {
+            if ($barra.Style -ne 'Blocks') { $barra.Style = 'Blocks'; $barra.Maximum = 100 }
+            $barra.Value = [int][math]::Min(100, [math]::Floor($bytes * 100 / $total))
+            $script:avCardMissing.Status.Text = ('{0} {1:N1} de {2:N1} MB' -f $s.Stage, ($bytes / 1MB), ($total / 1MB))
+        } elseif (-not $s.Cancel) {
+            $script:avCardMissing.Status.Text = [string]$s.Stage
+        }
+        if (-not $job.Handle.IsCompleted) { return }
+
+        $script:avDlJob = $null
+        $res = $null
+        try {
+            $salida = $job.PS.EndInvoke($job.Handle)
+            if ($salida -and $salida.Count -gt 0) { $res = $salida[$salida.Count - 1] }
+        } catch {
+            Write-Diag ('ERROR en la descarga de Sylred: ' + $_.Exception.ToString())
+        } finally {
+            try { $job.PS.Dispose() } catch { }
+        }
+        $barra.Visible = $false
+        $barra.Style = 'Blocks'
+        $barra.Value = 0
+        if (-not $res -or -not $res.Ok) {
+            $motivo = 'error desconocido'
+            if ($res -and $res.Error) { $motivo = [string]$res.Error }
+            $script:avCardMissing.Status.Text = 'Descarga no completada.'
+            Add-TabLog $script:avLog ('No se ha instalado Sylred Antivirus: {0}' -f ($motivo -replace "`r?`n", ' ')) 'ERROR'
+            if (-not $s.Cancel -and -not $UiSmokeTest) {
+                [void][System.Windows.Forms.MessageBox]::Show(("No se ha podido descargar Sylred Antivirus.`n`n{0}" -f $motivo), "$script:AppName - antivirus", 'OK', 'Warning')
+            }
+            $script:avDlTimer.Stop()
+            Update-AvButtons
+            return
+        }
+        Add-TabLog $script:avLog ('Descargado SylredAntivirus {0} ({1:N1} MB). SHA-256 correcto: {2}' -f $res.Version, ($res.Size / 1MB), $res.Hash) 'OK'
+        # El temporizador sigue disparándose mientras la confirmación está abierta:
+        # se para aquí y Start-AvInstaller lo vuelve a arrancar con el instalador.
+        $script:avDlTimer.Stop()
+        Start-AvInstaller $res
+        return
+    }
+
+    $proc = $script:avInstallProc
+    if ($proc) {
+        $terminado = $false
+        try { $terminado = $proc.HasExited } catch { $terminado = $true }
+        if (-not $terminado) { return }
+        $codigo = -1
+        try { $codigo = [int]$proc.ExitCode } catch { }
+        try { $proc.Dispose() } catch { }
+        $script:avInstallProc = $null
+        Remove-AvInstallerFile
+        if ($codigo -eq 0) {
+            Add-TabLog $script:avLog 'El instalador de Sylred Antivirus ha terminado correctamente.' 'OK'
+        } else {
+            Add-TabLog $script:avLog ('El instalador de Sylred Antivirus terminó con el código {0} (puede que se cancelara).' -f $codigo) 'WARN'
+        }
+        $script:avCardMissing.Status.Text = ''
+        $script:avDlTimer.Stop()
+        Update-AvLocalState
+        if (Test-AvTabVisible) { Start-AvMonitor }
+        return
+    }
+    $script:avDlTimer.Stop()
+}
+
+# Instaladores que quedaron de otra sesión (por ejemplo, si se cerró WinTaller
+# con el instalador abierto). Solo los descargados por WinTaller.
+function Remove-AvLeftoverInstallers {
+    if ($script:avDlJob -or $script:avInstallProc) { return }
+    try {
+        $dir = Get-WorkDir
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'wintaller_*_SylredAntivirus-*-x64-setup.exe' -ErrorAction SilentlyContinue)) {
+            try {
+                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                Write-Diag ('Instalador de Sylred sobrante borrado: ' + $f.FullName)
+            } catch { }
+        }
+    } catch { }
+}
+
+function Remove-AvInstallerFile {
+    if ($script:avInstallFile) {
+        Remove-Item -LiteralPath $script:avInstallFile.File -Force -ErrorAction SilentlyContinue
+        $script:avInstallFile = $null
+    }
+}
+
+function Start-AvInstaller {
+    param($Download)
+    $script:avInstallFile = $Download
+    $r = 'Yes'
+    if (-not $UiSmokeTest) {
+        $r = [System.Windows.Forms.MessageBox]::Show(
+            ("Descarga verificada: Sylred Antivirus {0}`nSHA-256: {1}`n`nSe abrirá su instalador normal (pedirá permisos de administrador si hace falta). Windows SmartScreen puede avisar porque el instalador no está firmado.`n`n¿Ejecutar el instalador ahora?" -f $Download.Version, $Download.Hash),
+            "$script:AppName - instalar Sylred Antivirus", 'YesNo', 'Question')
+    }
+    if ($r -ne 'Yes') {
+        Add-TabLog $script:avLog 'Instalación cancelada. Se ha borrado el instalador descargado.' 'WARN'
+        Remove-AvInstallerFile
+        $script:avDlTimer.Stop()
+        Update-AvButtons
+        return
+    }
+    # El archivo no debe haber cambiado desde que se comprobó el hash.
+    try {
+        $actual = Get-Item -LiteralPath $Download.File -ErrorAction Stop
+        if ($actual.Length -ne $Download.Size -or $actual.LastWriteTimeUtc -ne $Download.Written) { throw 'el archivo ha cambiado después de comprobarlo' }
+        $script:avInstallProc = Start-Process -FilePath $Download.File -Verb RunAs -PassThru -ErrorAction Stop
+        Add-TabLog $script:avLog 'Instalador de Sylred Antivirus abierto. Sigue sus pasos.' 'STEP'
+        $script:avCardMissing.Status.Text = 'Instalador abierto: sigue sus pasos. Esta pestaña se actualizará al terminar.'
+        $script:avDlTimer.Start()
+    } catch {
+        Add-TabLog $script:avLog ('No se ha ejecutado el instalador: {0}' -f $_.Exception.Message) 'ERROR'
+        $script:avInstallProc = $null
+        Remove-AvInstallerFile
+        $script:avDlTimer.Stop()
+    }
+    Update-AvButtons
+}
+
+# Se llama al cerrar la ventana.
+function Stop-AvAll {
+    try { $script:avTimer.Stop() } catch { }
+    try { $script:avDlTimer.Stop() } catch { }
+    if ($script:avDlShared) { $script:avDlShared.Cancel = $true }
+    foreach ($job in @($script:avPipeJob, $script:avDlJob)) {
+        if ($job) { try { [void]$job.PS.BeginStop($null, $null) } catch { } }
+    }
+    $script:avPipeJob = $null
+    $script:avDlJob = $null
+    if ($script:avPool) {
+        try { [void]$script:avPool.BeginClose($null, $null) } catch { }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Eventos de la pestaña Antivirus
+# ---------------------------------------------------------------------------
+
+$script:btnAvQuick.add_Click({ Start-AvScan -Kind 'quick' })
+$script:btnAvFull.add_Click({ Start-AvScan -Kind 'full' })
+$script:btnAvFolder.add_Click({ Start-AvFolderScan })
+$script:btnAvUpdate.add_Click({ Invoke-AvAction (New-SylredRequest 'update.run') 'Actualizar firmas' })
+$script:btnAvStop.add_Click({ Invoke-AvAction (New-SylredRequest 'scan.cancel') 'Detener análisis' })
+$script:btnAvOpen.add_Click({ Open-AvSylred })
+$script:btnAvManage.add_Click({ Open-AvSylred })
+$script:btnAvQuarantine.add_Click({ Start-AvQuarantine })
+$script:btnAvInstall.add_Click({ Start-AvInstall })
+$script:btnAvCancelDownload.add_Click({ Stop-AvDownload })
+$script:btnAvProject.add_Click({ Open-AvUrl $script:SylredReleasesUrl })
+$script:btnAvStartService.add_Click({ Start-AvService })
+$script:lnkAvUpdate.add_LinkClicked({ if ($script:avUpdateUrl) { Open-AvUrl $script:avUpdateUrl } })
+$script:avThreatList.add_SelectedIndexChanged({ Update-AvButtons })
+$btnAvSave.add_Click({ Save-LogBox $script:avLog 'registro_antivirus' })
+$btnAvClear.add_Click({ $script:avLog.Clear() })
+
+
+# ---------------------------------------------------------------------------
 # Subpestaña: Inicio (programas que arrancan con Windows)
 # ---------------------------------------------------------------------------
 
@@ -14031,7 +15768,7 @@ function Set-SubTabOrder {
 Set-SubTabOrder $script:subSistema    @($tabServices, $tabInicio, $tabDrivers)
 Set-SubTabOrder $script:subOptim      @($tabOptimize, $tabEquipo)
 Set-SubTabOrder $script:subProgramas  @($tabPrograms, $tabUninstall)
-Set-SubTabOrder $script:subProteccion @($tabSeguridad, $tabPuertos, $tabPrivacidad, $tabCopias)
+Set-SubTabOrder $script:subProteccion @($tabSeguridad, $tabAntivirus, $tabPuertos, $tabPrivacidad, $tabCopias)
 
 # Acciones al mostrar cada subpestaña (carga perezosa y tamaño de los paneles)
 function Invoke-TabActivated {
@@ -14144,6 +15881,21 @@ function Invoke-TabActivated {
                 Add-TabLog $script:pvLog ('No se pudo buscar la telemetría: {0}' -f $_.Exception.Message) 'ERROR'
                 Write-Diag ('ERROR en la pestaña Privacidad: ' + $_.Exception.ToString())
             }
+        }
+        return
+    }
+
+    if ($Page -eq $tabAntivirus) {
+        try {
+            $script:avSplit.Panel1MinSize = 560
+            $script:avSplit.Panel2MinSize = 300
+            $script:avSplit.SplitterDistance = 700
+        } catch { }
+        try {
+            Start-AvMonitor
+        } catch {
+            Add-TabLog $script:avLog ('No se pudo comprobar Sylred Antivirus: {0}' -f $_.Exception.Message) 'ERROR'
+            Write-Diag ('ERROR en la pestaña Antivirus: ' + $_.Exception.ToString())
         }
         return
     }

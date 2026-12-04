@@ -32,7 +32,7 @@ Desde la versión 2.0 hay **4 pestañas principales**, cada una con sus subpesta
 | **Sistema** | Servicios · Inicio · Drivers |
 | **Optimización** | Limpieza y mantenimiento · Rendimiento |
 | **Programas** | Instalar · Desinstalar |
-| **Protección** | Seguridad · Puertos · Privacidad · Copias |
+| **Protección** | Seguridad · Antivirus · Puertos · Privacidad · Copias |
 
 ---
 
@@ -412,6 +412,37 @@ Detalles:
 - **Análisis, actualización de firmas y eliminar amenazas necesitan administrador** (`Iniciar.bat`). La revisión funciona sin elevación, aunque BitLocker y el arranque seguro solo se comprueban como administrador.
 - Si el equipo tiene **otro antivirus** (ESET, Avast, Kaspersky…), Defender queda en **modo pasivo**: se puede analizar bajo demanda, pero la protección en tiempo real y la eliminación automática las hace el otro antivirus. La pestaña lo indica.
 - Un programa de inicio **sin firma** no es necesariamente malware, pero conviene revisarlo y analizar su carpeta.
+
+---
+
+## Protección › Antivirus (Sylred Antivirus, opcional)
+
+Integración con [Sylred Antivirus](https://github.com/SylredComputers/sylred-antivirus), el antivirus gratuito de Sylred Computers basado en ClamAV. **WinTaller no incluye ni instala ClamAV**: Sylred se instala aparte y WinTaller solo habla con su servicio (`SylredAV`) por la tubería local `\\.\pipe\SylredAV`. No se duplican motores ni memoria, y si Sylred no está instalado el resto de WinTaller funciona igual.
+
+La subpestaña muestra una de tres vistas:
+
+| Situación | Qué se ve |
+|---|---|
+| **No instalado** | Explicación y botón **Descargar e instalar Sylred Antivirus**. Consulta la última publicación en GitHub, descarga el instalador y `SHA256SUMS.txt` solo desde `github.com/SylredComputers/sylred-antivirus/releases/download/…` y comprueba el SHA-256. Si no coincide, borra el archivo y no instala nada. Después pide confirmación y abre el instalador normal de Sylred (no es una instalación silenciosa). |
+| **Servicio detenido** | Aviso en rojo y botón **Iniciar servicio** (necesita administrador). Si el servicio está deshabilitado, lo indica en lugar de cambiarlo. |
+| **En marcha** | Estado (protección, versión, motor ClamAV, firmas, última actualización, amenazas, protección residente, último análisis, cuarentena y avisos de Sylred), análisis en curso con su barra de progreso y la lista de amenazas pendientes. |
+
+| Botón | Qué hace |
+|---|---|
+| **Análisis rápido / completo** | Pide a Sylred que analice. El análisis lo hace su servicio: sigue aunque cierres WinTaller. |
+| **Analizar carpeta...** | Elige una carpeta o unidad **local** (no de red). |
+| **Actualizar firmas** | Descarga las firmas de ClamAV con FreshClam. |
+| **Detener análisis** | Cancela el análisis en curso. |
+| **Poner en cuarentena** | Aísla la amenaza seleccionada en la cuarentena cifrada de Sylred. |
+| **Restaurar, eliminar o ajustes en Sylred... / Abrir Sylred Antivirus** | Abre la interfaz de Sylred, que es donde se restaura, elimina o ignora una amenaza y se cambian los ajustes (exigen permisos y los gestiona Sylred). |
+
+Detalles:
+
+- El estado se refresca cada 2,5 segundos **solo mientras la subpestaña está a la vista**. Todas las consultas y la descarga van en segundo plano: la ventana nunca se queda congelada.
+- Antes de instalarlo: Sylred necesita unos **2 GB de RAM** y su instalador **no está firmado**, así que Windows SmartScreen puede avisar ("Más información" > "Ejecutar de todas formas").
+- El SHA-256 se compara con el `SHA256SUMS.txt` de la misma publicación: detecta descargas dañadas o alteradas por el camino, pero no sustituye a una firma digital.
+- WinTaller **no desactiva ni modifica Microsoft Defender** y no escribe nada en el registro ni en las carpetas de Sylred: solo lee su estado.
+- Si Sylred cambia de versión y algún dato no llega o cambia de formato, se muestra "dato no disponible" en lugar de fallar.
 
 ---
 
