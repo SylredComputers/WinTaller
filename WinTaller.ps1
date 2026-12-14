@@ -4138,6 +4138,919 @@ return [pscustomobject]$res
 '@
 
 
+# ---------------------------------------------------------------------------
+# Pruebas: motor de estrés y diagnóstico
+# ---------------------------------------------------------------------------
+# Programado desde cero para WinTaller: no contiene código de otros programas.
+# El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
+# antes de -SelfTest, para que la autocomprobación pueda probarlo.
+$script:PruebasEngineSource = @'
+// Motor de pruebas de WinTaller (CPU y monitor del sistema).
+// Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
+// Windows PowerShell 5.1). Sin código de terceros.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace WinTaller.Pruebas
+{
+    // Una prueba que el monitor puede detener (por ejemplo, por temperatura).
+    public interface IStressTest
+    {
+        void Stop(string reason);
+        bool IsRunning { get; }
+    }
+
+    // Unidad de trabajo de la CPU: con la misma semilla debe dar siempre el
+    // mismo resultado. Cada hilo usa su propia copia (sus propios datos).
+    public abstract class CpuKernel
+    {
+        public abstract string Name { get; }
+        public abstract ulong Run(int seed);
+        public abstract CpuKernel CreateCopy();
+
+        protected static ulong Mix(ulong h, ulong v)
+        {
+            unchecked
+            {
+                h ^= v + 0x9E3779B97F4A7C15UL + (h << 6) + (h >> 2);
+                return h * 0xBF58476D1CE4E5B9UL;
+            }
+        }
+    }
+
+    // Coma flotante de doble precisión: multiplicación, suma, raíz cuadrada y
+    // división (todas con redondeo IEEE exacto, así que el resultado es fijo).
+    public sealed class FloatKernel : CpuKernel
+    {
+        private readonly double[] data;
+        private readonly int passes;
+        private readonly string name;
+
+        public FloatKernel(int size, int passes, string name)
+        {
+            this.data = new double[size];
+            this.passes = passes;
+            this.name = name;
+        }
+
+        public override string Name { get { return name; } }
+
+        public override CpuKernel CreateCopy() { return new FloatKernel(data.Length, passes, name); }
+
+        public override ulong Run(int seed)
+        {
+            unchecked
+            {
+                double[] a = data;
+                int n = a.Length;
+                double s = 1.0 + seed * 0.0078125;
+                for (int i = 0; i < n; i++) { a[i] = s + (i & 1023) * 0.0009765625; }
+                for (int p = 0; p < passes; p++)
+                {
+                    double extra = (p & 3) * 0.125;
+                    for (int i = 0; i < n; i++)
+                    {
+                        double y = a[i] * 1.0000001192092896 + 0.4999999;
+                        y = Math.Sqrt(y * y + 2.0) - 0.75;
+                        a[i] = y / 1.0000002384185791 + extra;
+                    }
+                }
+                ulong h = 0x84222325CBF29CE4UL;
+                for (int i = 0; i < n; i++) { h = Mix(h, (ulong)BitConverter.DoubleToInt64Bits(a[i])); }
+                return h;
+            }
+        }
+    }
+
+    // Enteros de 64 bits: multiplicación, división, desplazamientos y accesos
+    // a memoria que dependen del valor anterior (no se pueden adelantar).
+    public sealed class IntegerKernel : CpuKernel
+    {
+        private readonly ulong[] data;
+        private readonly int passes;
+        private readonly string name;
+
+        public IntegerKernel(int sizePowerOfTwo, int passes, string name)
+        {
+            this.data = new ulong[sizePowerOfTwo];
+            this.passes = passes;
+            this.name = name;
+        }
+
+        public override string Name { get { return name; } }
+
+        public override CpuKernel CreateCopy() { return new IntegerKernel(data.Length, passes, name); }
+
+        public override ulong Run(int seed)
+        {
+            unchecked
+            {
+                ulong[] d = data;
+                int n = d.Length;
+                ulong mask = (ulong)(n - 1);
+                ulong x = 0x9E3779B97F4A7C15UL ^ ((ulong)(seed + 1) * 0xBF58476D1CE4E5B9UL);
+                for (int i = 0; i < n; i++)
+                {
+                    x = x * 6364136223846793005UL + 1442695040888963407UL;
+                    d[i] = x;
+                }
+                ulong h = 0;
+                for (int p = 0; p < passes; p++)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        int j = (int)((x >> 33) & mask);
+                        ulong v = d[j];
+                        x ^= v + (x << 7) + (x >> 3);
+                        x *= 0x94D049BB133111EBUL;
+                        x += x / (v | 1UL);
+                        d[j] = v ^ (x >> 11);
+                        x = (x << 13) | (x >> 51);
+                    }
+                    h = Mix(h, x + (ulong)p);
+                }
+                for (int i = 0; i < n; i += 7) { h = Mix(h, d[i]); }
+                return h;
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    internal struct FloatBits
+    {
+        [FieldOffset(0)] public float F;
+        [FieldOffset(0)] public uint U;
+    }
+
+#if WT_SIMD
+    // Vectorial: cuatro valores a la vez con System.Numerics.Vector4 (SSE).
+    public sealed class VectorKernel : CpuKernel
+    {
+        private readonly System.Numerics.Vector4[] data;
+        private readonly int passes;
+        private readonly string name;
+
+        public VectorKernel(int size, int passes, string name)
+        {
+            this.data = new System.Numerics.Vector4[size];
+            this.passes = passes;
+            this.name = name;
+        }
+
+        public override string Name { get { return name; } }
+
+        public override CpuKernel CreateCopy() { return new VectorKernel(data.Length, passes, name); }
+
+        public override ulong Run(int seed)
+        {
+            unchecked
+            {
+                System.Numerics.Vector4[] a = data;
+                int n = a.Length;
+                float s = 1.0f + seed * 0.0078125f;
+                for (int i = 0; i < n; i++)
+                {
+                    float f = s + (i & 255) * 0.00390625f;
+                    a[i] = new System.Numerics.Vector4(f, f + 0.25f, f + 0.5f, f + 0.75f);
+                }
+                System.Numerics.Vector4 m = new System.Numerics.Vector4(1.0000001f, 0.9999999f, 1.0000002f, 0.9999998f);
+                System.Numerics.Vector4 c = new System.Numerics.Vector4(0.5f, 0.375f, 0.25f, 0.125f);
+                System.Numerics.Vector4 two = new System.Numerics.Vector4(2.0f);
+                System.Numerics.Vector4 k = new System.Numerics.Vector4(0.75f);
+                for (int p = 0; p < passes; p++)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        System.Numerics.Vector4 y = a[i] * m + c;
+                        a[i] = System.Numerics.Vector4.SquareRoot(y * y + two) - k;
+                    }
+                }
+                ulong h = 0x6A09E667F3BCC909UL;
+                FloatBits b = new FloatBits();
+                for (int i = 0; i < n; i++)
+                {
+                    System.Numerics.Vector4 v = a[i];
+                    b.F = v.X; ulong w = b.U;
+                    b.F = v.Y; w = (w << 32) | b.U;
+                    h = Mix(h, w);
+                    b.F = v.Z; w = b.U;
+                    b.F = v.W; w = (w << 32) | b.U;
+                    h = Mix(h, w);
+                }
+                return h;
+            }
+        }
+    }
+#endif
+
+    public sealed class CpuSnapshot
+    {
+        public string State;          // Preparando, En marcha, Terminada, Detenida, Error
+        public bool Finished;
+        public double ElapsedSeconds;
+        public double DurationSeconds;
+        public long Iterations;
+        public long Errors;
+        public string[] ErrorDetails;
+        public int Threads;
+        public string ModeName;
+        public string Kernels;
+        public string StopReason;
+    }
+
+    // Prueba de estrés del procesador. Cada hilo repite unidades de trabajo y
+    // compara cada resultado con el de referencia: una diferencia es un error
+    // de cálculo (inestabilidad), no solo calor.
+    public sealed class CpuStress : IStressTest, IDisposable
+    {
+        public const int SeedCount = 8;
+        private const int MaxErrorDetails = 25;
+
+        private readonly int mode;
+        private readonly int threadCount;
+        private readonly List<CpuKernel> prototypes = new List<CpuKernel>();
+        private ulong[][] references;
+        private readonly object sync = new object();
+        private readonly List<string> errorDetails = new List<string>();
+        private readonly Stopwatch watch = new Stopwatch();
+        private Thread coordinator;
+        private Thread[] workers;
+        private volatile bool cancel;
+        private volatile bool running;
+        private volatile bool finished;
+        private int injectFaults;
+        private long iterations;
+        private long errors;
+        private double durationSeconds;
+        private string state = "Preparada";
+        private string stopReason = "";
+        private int activeWorkers;
+
+        public static bool SimdAvailable
+        {
+            get
+            {
+#if WT_SIMD
+                return true;
+#else
+                return false;
+#endif
+            }
+        }
+
+        // mode: 0 = ligero, 1 = normal, 2 = máximo. threads: 0 = automático.
+        public CpuStress(int mode, int threads)
+        {
+            if (mode < 0 || mode > 2) { throw new ArgumentOutOfRangeException("mode"); }
+            this.mode = mode;
+            int logicos = Environment.ProcessorCount;
+            if (threads <= 0)
+            {
+                threads = (mode == 0) ? Math.Max(1, logicos / 2) : logicos;
+            }
+            this.threadCount = Math.Max(1, Math.Min(threads, 256));
+            if (mode == 2)
+            {
+                // Datos grandes: también cargan las cachés L2/L3 y el controlador de memoria.
+                prototypes.Add(new FloatKernel(65536, 4, "coma flotante (datos grandes)"));
+                prototypes.Add(new IntegerKernel(131072, 2, "enteros (datos grandes)"));
+#if WT_SIMD
+                prototypes.Add(new VectorKernel(16384, 8, "vectorial SIMD"));
+#endif
+            }
+            else
+            {
+                prototypes.Add(new FloatKernel(2048, 128, "coma flotante"));
+                prototypes.Add(new IntegerKernel(4096, 16, "enteros"));
+#if WT_SIMD
+                if (mode == 1) { prototypes.Add(new VectorKernel(1024, 128, "vectorial SIMD")); }
+#endif
+            }
+        }
+
+        public bool IsRunning { get { return running; } }
+        public int ThreadCount { get { return threadCount; } }
+
+        public string ModeName
+        {
+            get { return mode == 0 ? "Ligero" : (mode == 1 ? "Normal" : "Máximo"); }
+        }
+
+        public string KernelNames
+        {
+            get
+            {
+                string[] nombres = new string[prototypes.Count];
+                for (int i = 0; i < prototypes.Count; i++) { nombres[i] = prototypes[i].Name; }
+                return string.Join(", ", nombres);
+            }
+        }
+
+        public void Start(double seconds)
+        {
+            lock (sync)
+            {
+                if (running || coordinator != null) { throw new InvalidOperationException("La prueba ya se ha iniciado."); }
+                if (seconds <= 0) { throw new ArgumentOutOfRangeException("seconds"); }
+                durationSeconds = seconds;
+                running = true;
+                state = "Preparando";
+            }
+            coordinator = new Thread(Coordinate);
+            coordinator.IsBackground = true;
+            coordinator.Name = "WinTaller CPU (preparación)";
+            coordinator.Priority = ThreadPriority.BelowNormal;
+            coordinator.Start();
+        }
+
+        public void Stop(string reason)
+        {
+            lock (sync)
+            {
+                if (!running) { return; }
+                if (string.IsNullOrEmpty(stopReason)) { stopReason = reason ?? ""; }
+            }
+            cancel = true;
+        }
+
+        // Solo para la autocomprobación: falsea el resultado de las siguientes
+        // unidades para comprobar que el error se detecta y se cuenta.
+        public void InjectFault(int count)
+        {
+            Interlocked.Exchange(ref injectFaults, Math.Max(0, count));
+        }
+
+        public bool WaitForExit(int milliseconds)
+        {
+            Thread t = coordinator;
+            if (t == null) { return true; }
+            return t.Join(milliseconds);
+        }
+
+        private void AddError(string detail)
+        {
+            Interlocked.Increment(ref errors);
+            lock (sync)
+            {
+                if (errorDetails.Count < MaxErrorDetails) { errorDetails.Add(detail); }
+            }
+        }
+
+        private void Coordinate()
+        {
+            try
+            {
+                // Resultados de referencia: cada unidad se calcula dos veces y, si no
+                // coinciden, una tercera (ya eso es un fallo del procesador).
+                references = new ulong[prototypes.Count][];
+                for (int k = 0; k < prototypes.Count && !cancel; k++)
+                {
+                    references[k] = new ulong[SeedCount];
+                    for (int s = 0; s < SeedCount && !cancel; s++)
+                    {
+                        ulong r1 = prototypes[k].Run(s);
+                        ulong r2 = prototypes[k].Run(s);
+                        if (r1 != r2)
+                        {
+                            ulong r3 = prototypes[k].Run(s);
+                            AddError(string.Format("{0}: resultado distinto al calcular la referencia (semilla {1})", prototypes[k].Name, s));
+                            r1 = (r3 == r2) ? r2 : r1;
+                        }
+                        references[k][s] = r1;
+                    }
+                }
+                if (cancel) { Finish("Detenida"); return; }
+
+                lock (sync) { state = "En marcha"; }
+                watch.Start();
+                workers = new Thread[threadCount];
+                activeWorkers = threadCount;
+                for (int i = 0; i < threadCount; i++)
+                {
+                    int indice = i;
+                    workers[i] = new Thread(delegate() { Work(indice); });
+                    workers[i].IsBackground = true;
+                    workers[i].Name = "WinTaller CPU " + i;
+                    workers[i].Priority = ThreadPriority.BelowNormal;
+                    workers[i].Start();
+                }
+                for (int i = 0; i < threadCount; i++) { workers[i].Join(); }
+                watch.Stop();
+                Finish(cancel ? "Detenida" : "Terminada");
+            }
+            catch (Exception ex)
+            {
+                cancel = true;
+                AddError("Fallo del motor: " + ex.Message);
+                watch.Stop();
+                Finish("Error");
+            }
+        }
+
+        private void Finish(string finalState)
+        {
+            lock (sync)
+            {
+                state = finalState;
+                running = false;
+                finished = true;
+            }
+        }
+
+        private void Work(int index)
+        {
+            try
+            {
+                CpuKernel[] kernels = new CpuKernel[prototypes.Count];
+                for (int k = 0; k < kernels.Length; k++) { kernels[k] = prototypes[k].CreateCopy(); }
+                int unidad = index;
+                while (!cancel && watch.Elapsed.TotalSeconds < durationSeconds)
+                {
+                    int k = unidad % kernels.Length;
+                    int s = (unidad / kernels.Length + index) % SeedCount;
+                    ulong r = kernels[k].Run(s);
+                    if (Thread.VolatileRead(ref injectFaults) > 0 && Interlocked.Decrement(ref injectFaults) >= 0) { r ^= 1UL; }
+                    if (r != references[k][s])
+                    {
+                        AddError(string.Format("{0:hh\\:mm\\:ss} · hilo {1} · {2} · semilla {3}: resultado incorrecto",
+                            watch.Elapsed, index, kernels[k].Name, s));
+                    }
+                    Interlocked.Increment(ref iterations);
+                    unidad++;
+                }
+            }
+            catch (Exception ex)
+            {
+                AddError(string.Format("hilo {0}: {1}", index, ex.Message));
+                cancel = true;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeWorkers);
+            }
+        }
+
+        public CpuSnapshot GetSnapshot()
+        {
+            CpuSnapshot s = new CpuSnapshot();
+            lock (sync)
+            {
+                s.State = state;
+                s.Finished = finished;
+                s.StopReason = stopReason;
+                s.ErrorDetails = errorDetails.ToArray();
+            }
+            s.ElapsedSeconds = watch.Elapsed.TotalSeconds;
+            s.DurationSeconds = durationSeconds;
+            s.Iterations = Interlocked.Read(ref iterations);
+            s.Errors = Interlocked.Read(ref errors);
+            s.Threads = threadCount;
+            s.ModeName = ModeName;
+            s.Kernels = KernelNames;
+            return s;
+        }
+
+        public void Dispose()
+        {
+            Stop("cerrada");
+            WaitForExit(5000);
+        }
+    }
+
+    public sealed class MonitorSample
+    {
+        public DateTime Time;
+        public double CpuPercent;
+        public double CpuMhz = double.NaN;
+        public double CpuTemp = double.NaN;
+        public long RamTotalMB;
+        public long RamUsedMB;
+        public long RamAvailableMB;
+    }
+
+    // Lee cada segundo la carga y la frecuencia de la CPU, la RAM y, si el equipo
+    // la da sin driver, la temperatura (zona térmica ACPI, solo orientativa).
+    // Detiene las pruebas vigiladas si la temperatura pasa del límite.
+    public sealed class SystemMonitor : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileTime { public uint Low; public uint High; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private class MemoryStatusEx
+        {
+            public uint dwLength = (uint)Marshal.SizeOf(typeof(MemoryStatusEx));
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatusEx buffer);
+
+        private const int MaxHistory = 20000;
+        private readonly int intervalMs;
+        private readonly double baseMhz;
+        private readonly object sync = new object();
+        private readonly List<MonitorSample> history = new List<MonitorSample>();
+        private readonly List<IStressTest> guarded = new List<IStressTest>();
+        private Thread thread;
+        private volatile bool stop;
+        private MonitorSample current;
+        private PerformanceCounter perfCounter;
+        private bool tempEnabled = true;
+        private string frequencySource = "no disponible";
+        private string temperatureSource = "no disponible";
+        private string tempError = "";
+        private string autoStopReason = "";
+        private ulong lastIdle, lastKernel, lastUser;
+
+        public double CpuTempLimit = 95.0;
+
+        public SystemMonitor(int intervalMs, double baseMhz)
+        {
+            this.intervalMs = Math.Max(250, intervalMs);
+            this.baseMhz = baseMhz;
+        }
+
+        public string FrequencySource { get { lock (sync) { return frequencySource; } } }
+        public string TemperatureSource { get { lock (sync) { return temperatureSource; } } }
+        public string TemperatureError { get { lock (sync) { return tempError; } } }
+        public string AutoStopReason { get { lock (sync) { return autoStopReason; } } }
+
+        public void Guard(IStressTest test)
+        {
+            lock (sync) { if (test != null && !guarded.Contains(test)) { guarded.Add(test); } }
+        }
+
+        public void Start()
+        {
+            if (thread != null) { return; }
+            stop = false;
+            ReadCpuTimes(out lastIdle, out lastKernel, out lastUser);
+            if (baseMhz > 0)
+            {
+                try
+                {
+                    perfCounter = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total", true);
+                    perfCounter.NextValue();
+                    frequencySource = "contador de rendimiento de Windows";
+                }
+                catch (Exception)
+                {
+                    perfCounter = null;
+                }
+            }
+            thread = new Thread(Loop);
+            thread.IsBackground = true;
+            thread.Name = "WinTaller monitor";
+            thread.Priority = ThreadPriority.AboveNormal;
+            thread.Start();
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            Thread t = thread;
+            if (t != null) { t.Join(3000); }
+            thread = null;
+            if (perfCounter != null) { try { perfCounter.Dispose(); } catch (Exception) { } perfCounter = null; }
+        }
+
+        public MonitorSample Current { get { lock (sync) { return current; } } }
+
+        public MonitorSample[] GetHistory()
+        {
+            lock (sync) { return history.ToArray(); }
+        }
+
+        public void ClearHistory()
+        {
+            lock (sync) { history.Clear(); autoStopReason = ""; }
+        }
+
+        private static ulong ToULong(FileTime f) { return ((ulong)f.High << 32) | f.Low; }
+
+        private static bool ReadCpuTimes(out ulong idle, out ulong kernel, out ulong user)
+        {
+            FileTime i, k, u;
+            if (GetSystemTimes(out i, out k, out u))
+            {
+                idle = ToULong(i); kernel = ToULong(k); user = ToULong(u);
+                return true;
+            }
+            idle = 0; kernel = 0; user = 0;
+            return false;
+        }
+
+        private void Loop()
+        {
+            int vuelta = 0;
+            while (!stop)
+            {
+                try { Sample(vuelta); } catch (Exception) { }
+                vuelta++;
+                int esperado = intervalMs;
+                while (esperado > 0 && !stop)
+                {
+                    Thread.Sleep(Math.Min(100, esperado));
+                    esperado -= 100;
+                }
+            }
+        }
+
+        private void Sample(int vuelta)
+        {
+            MonitorSample m = new MonitorSample();
+            m.Time = DateTime.Now;
+
+            ulong idle, kernel, user;
+            if (ReadCpuTimes(out idle, out kernel, out user))
+            {
+                ulong dIdle = idle - lastIdle;
+                ulong dTotal = (kernel - lastKernel) + (user - lastUser); // kernel incluye idle
+                if (dTotal > 0) { m.CpuPercent = Math.Max(0.0, Math.Min(100.0, 100.0 * (dTotal - dIdle) / dTotal)); }
+                lastIdle = idle; lastKernel = kernel; lastUser = user;
+            }
+
+            if (perfCounter != null)
+            {
+                try { m.CpuMhz = Math.Round(perfCounter.NextValue() * baseMhz / 100.0); } catch (Exception) { }
+            }
+
+            MemoryStatusEx mem = new MemoryStatusEx();
+            if (GlobalMemoryStatusEx(mem))
+            {
+                m.RamTotalMB = (long)(mem.ullTotalPhys / 1048576UL);
+                m.RamAvailableMB = (long)(mem.ullAvailPhys / 1048576UL);
+                m.RamUsedMB = m.RamTotalMB - m.RamAvailableMB;
+            }
+
+            // La consulta WMI tarda: cada 2 s, y si falla una vez no se repite.
+            MonitorSample anterior = Current;
+            if (anterior != null) { m.CpuTemp = anterior.CpuTemp; }
+            if (tempEnabled && (vuelta % 2) == 0) { m.CpuTemp = ReadAcpiTemperature(); }
+
+            List<IStressTest> aDetener = null;
+            lock (sync)
+            {
+                current = m;
+                history.Add(m);
+                if (history.Count > MaxHistory) { history.RemoveRange(0, history.Count - MaxHistory); }
+                if (!double.IsNaN(m.CpuTemp) && m.CpuTemp >= CpuTempLimit && guarded.Count > 0)
+                {
+                    autoStopReason = string.Format("temperatura de la CPU de {0:0} °C (límite {1:0} °C)", m.CpuTemp, CpuTempLimit);
+                    aDetener = new List<IStressTest>(guarded);
+                }
+            }
+            if (aDetener != null)
+            {
+                foreach (IStressTest t in aDetener)
+                {
+                    if (t.IsRunning) { t.Stop("Parada automática: " + autoStopReason); }
+                }
+            }
+        }
+
+        private double ReadAcpiTemperature()
+        {
+            try
+            {
+                double maximo = double.NaN;
+                using (ManagementObjectSearcher buscador = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"))
+                {
+                    buscador.Options.Timeout = TimeSpan.FromSeconds(2);
+                    foreach (ManagementObject o in buscador.Get())
+                    {
+                        using (o)
+                        {
+                            object valor = o["CurrentTemperature"];
+                            if (valor == null) { continue; }
+                            double c = (Convert.ToDouble(valor) - 2731.5) / 10.0;
+                            if (c > 0 && c < 130 && (double.IsNaN(maximo) || c > maximo)) { maximo = c; }
+                        }
+                    }
+                }
+                lock (sync) { temperatureSource = double.IsNaN(maximo) ? "no disponible" : "zona térmica ACPI (orientativa)"; }
+                if (double.IsNaN(maximo)) { tempEnabled = false; }
+                return double.IsNaN(maximo) ? double.NaN : Math.Round(maximo, 1);
+            }
+            catch (Exception ex)
+            {
+                tempEnabled = false;
+                lock (sync) { temperatureSource = "no disponible"; tempError = ex.Message; }
+                return double.NaN;
+            }
+        }
+
+        public void Dispose() { Stop(); }
+    }
+}
+'@
+$script:PruebasEngine = $null
+
+# Compila el motor una sola vez por sesión. Si System.Numerics.Vector4 está
+# disponible se incluye la prueba vectorial (SIMD); si esa compilación falla,
+# se compila sin ella. Devuelve Ok, Simd, Error y los segundos que ha tardado.
+function Initialize-PruebasEngine {
+    if ($script:PruebasEngine -and $script:PruebasEngine.Ok) { return $script:PruebasEngine }
+    $resultado = [pscustomobject]@{ Ok = $false; Simd = $false; Error = ''; Seconds = 0.0 }
+    $reloj = [System.Diagnostics.Stopwatch]::StartNew()
+    $tipo = 'WinTaller.Pruebas.CpuStress' -as [type]
+    if ($tipo) {
+        $resultado.Ok = $true
+        $resultado.Simd = [bool]$tipo::SimdAvailable
+    } else {
+        $intentos = New-Object System.Collections.ArrayList
+        try {
+            Add-Type -AssemblyName System.Numerics -ErrorAction Stop
+            $vector = 'System.Numerics.Vector4' -as [type]
+            $entero = 'System.Numerics.BigInteger' -as [type]
+            if ($vector -and $vector.Assembly.Location) {
+                $refs = @('System.Management', $vector.Assembly.Location)
+                if ($entero -and $entero.Assembly.Location) { $refs += $entero.Assembly.Location }
+                [void]$intentos.Add(@{ Simd = $true; Code = ("#define WT_SIMD`r`n" + $script:PruebasEngineSource); Refs = @($refs | Select-Object -Unique) })
+            }
+        } catch {
+            Write-Diag ('Pruebas: System.Numerics no disponible: ' + $_.Exception.Message)
+        }
+        [void]$intentos.Add(@{ Simd = $false; Code = $script:PruebasEngineSource; Refs = @('System.Management') })
+        foreach ($intento in $intentos) {
+            try {
+                Add-Type -TypeDefinition $intento.Code -Language CSharp -ReferencedAssemblies $intento.Refs -IgnoreWarnings -ErrorAction Stop
+                $resultado.Ok = $true
+                $resultado.Simd = $intento.Simd
+                $resultado.Error = ''
+                break
+            } catch {
+                $resultado.Error = $_.Exception.Message
+                Write-Diag ('Pruebas: no se pudo compilar el motor (SIMD {0}): {1}' -f $intento.Simd, $_.Exception.Message)
+            }
+        }
+    }
+    $reloj.Stop()
+    $resultado.Seconds = [math]::Round($reloj.Elapsed.TotalSeconds, 2)
+    if ($resultado.Ok) {
+        Write-Diag ('Pruebas: motor listo en {0:N2} s (SIMD: {1}).' -f $resultado.Seconds, $resultado.Simd)
+    }
+    $script:PruebasEngine = $resultado
+    return $resultado
+}
+
+# Modos de la prueba de procesador (el número es el que recibe el motor).
+function Get-PruebasCpuMode {
+    return @(
+        [pscustomobject]@{ Id = 0; Name = 'Ligero'; Detail = 'La mitad de los hilos del procesador, coma flotante y enteros. Para una primera comprobación o equipos con poca refrigeración.' },
+        [pscustomobject]@{ Id = 1; Name = 'Normal'; Detail = 'Todos los hilos: coma flotante, enteros y vectorial (si está disponible). Es la prueba de estabilidad recomendada.' },
+        [pscustomobject]@{ Id = 2; Name = 'Máximo'; Detail = 'Todos los hilos con datos grandes que cargan también las cachés y la memoria. Es la que más calienta: vigila la temperatura.' }
+    )
+}
+
+# Datos del procesador para la prueba (no toca la interfaz).
+function Get-PruebasCpuInfo {
+    $info = [pscustomobject]@{ Name = ''; Cores = 0; Logical = [Environment]::ProcessorCount; MaxMhz = 0 }
+    try {
+        $cpus = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop)
+        if ($cpus.Count -gt 0) {
+            $info.Name = ([string]$cpus[0].Name).Trim()
+            $info.MaxMhz = [int]$cpus[0].MaxClockSpeed
+            $nucleos = 0
+            foreach ($c in $cpus) { $nucleos += [int]$c.NumberOfCores }
+            $info.Cores = $nucleos
+        }
+    } catch {
+        Write-Diag ('Pruebas: no se pudo leer el procesador: ' + $_.Exception.Message)
+    }
+    return $info
+}
+
+# Alimentación: si hay batería y si el equipo está funcionando con ella.
+function Get-PruebasPowerState {
+    $estado = [pscustomobject]@{ HasBattery = $false; OnBattery = $false; Percent = $null }
+    try {
+        $energia = [System.Windows.Forms.SystemInformation]::PowerStatus
+        $carga = $energia.BatteryChargeStatus
+        $sinBateria = ($carga -band [System.Windows.Forms.BatteryChargeStatus]::NoSystemBattery) -ne 0
+        $desconocido = ($carga -band [System.Windows.Forms.BatteryChargeStatus]::Unknown) -ne 0
+        if (-not $sinBateria -and -not $desconocido) {
+            $estado.HasBattery = $true
+            if ($energia.BatteryLifePercent -ge 0 -and $energia.BatteryLifePercent -le 1) {
+                $estado.Percent = [int][math]::Round($energia.BatteryLifePercent * 100)
+            }
+        }
+        if ($energia.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Offline) { $estado.OnBattery = $true }
+    } catch { }
+    return $estado
+}
+
+# Temperatura y carga mínima, media y máxima de las muestras del monitor.
+function Get-PruebasTemperatureSummary {
+    param([object[]]$Samples)
+    $resumen = [pscustomobject]@{ Available = $false; Min = $null; Avg = $null; Max = $null; CpuAvg = $null; CpuMax = $null; Count = 0 }
+    $temps = New-Object System.Collections.Generic.List[double]
+    $cargas = New-Object System.Collections.Generic.List[double]
+    foreach ($m in @($Samples)) {
+        if ($null -eq $m) { continue }
+        $cargas.Add([double]$m.CpuPercent)
+        if (-not [double]::IsNaN([double]$m.CpuTemp)) { $temps.Add([double]$m.CpuTemp) }
+    }
+    $resumen.Count = $cargas.Count
+    if ($cargas.Count -gt 0) {
+        $medidaCarga = $cargas | Measure-Object -Average -Maximum
+        $resumen.CpuAvg = [math]::Round($medidaCarga.Average, 0)
+        $resumen.CpuMax = [math]::Round($medidaCarga.Maximum, 0)
+    }
+    if ($temps.Count -gt 0) {
+        $medida = $temps | Measure-Object -Minimum -Average -Maximum
+        $resumen.Available = $true
+        $resumen.Min = [math]::Round($medida.Minimum, 1)
+        $resumen.Avg = [math]::Round($medida.Average, 1)
+        $resumen.Max = [math]::Round($medida.Maximum, 1)
+    }
+    return $resumen
+}
+
+# Autocomprobación del motor (-SelfTest): unos segundos de CPU sin errores, el
+# monitor leyendo datos y un error inyectado a propósito que debe detectarse.
+function Invoke-PruebasCpuSelfCheck {
+    param([double]$Seconds = 2)
+    $res = [pscustomobject]@{
+        Ok = $false; Engine = $null; Iterations = 0; Errors = -1; Threads = 0; Kernels = ''
+        Samples = 0; RamTotalMB = 0; CpuPercent = $null; TempSource = ''; FreqSource = ''
+        InjectedDetected = $false; Problems = @()
+    }
+    $problemas = New-Object System.Collections.ArrayList
+    $res.Engine = Initialize-PruebasEngine
+    if (-not $res.Engine.Ok) {
+        [void]$problemas.Add('el motor no compila: ' + $res.Engine.Error)
+        $res.Problems = @($problemas)
+        return $res
+    }
+    $info = Get-PruebasCpuInfo
+    $cpu = $null
+    $monitor = $null
+    try {
+        $monitor = New-Object WinTaller.Pruebas.SystemMonitor -ArgumentList @(500, [double]$info.MaxMhz)
+        $monitor.Start()
+        $cpu = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @(1, 0)
+        $cpu.Start($Seconds)
+        if (-not $cpu.WaitForExit([int](($Seconds + 30) * 1000))) { [void]$problemas.Add('la prueba de CPU no ha terminado a tiempo') }
+        $s = $cpu.GetSnapshot()
+        $res.Iterations = $s.Iterations
+        $res.Errors = $s.Errors
+        $res.Threads = $s.Threads
+        $res.Kernels = $s.Kernels
+        if ($s.State -ne 'Terminada') { [void]$problemas.Add('estado final inesperado: ' + $s.State) }
+        if ($s.Iterations -le 0) { [void]$problemas.Add('no se ha completado ninguna unidad de trabajo') }
+        if ($s.Errors -ne 0) { [void]$problemas.Add(('errores de cálculo en el equipo de prueba: {0}' -f (@($s.ErrorDetails) -join ' | '))) }
+        $cpu.Dispose()
+        $cpu = $null
+
+        $historial = @($monitor.GetHistory())
+        $res.Samples = $historial.Count
+        $ultimo = $monitor.Current
+        if ($ultimo) {
+            $res.RamTotalMB = $ultimo.RamTotalMB
+            $res.CpuPercent = [math]::Round($ultimo.CpuPercent, 0)
+        }
+        $res.TempSource = $monitor.TemperatureSource
+        $res.FreqSource = $monitor.FrequencySource
+        if ($historial.Count -lt 2) { [void]$problemas.Add('el monitor no ha tomado muestras') }
+        if ($res.RamTotalMB -le 0) { [void]$problemas.Add('el monitor no lee la memoria') }
+
+        # Un resultado falseado debe contarse como error de cálculo.
+        $falso = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @(0, 1)
+        $falso.InjectFault(2)
+        $falso.Start(1)
+        [void]$falso.WaitForExit(30000)
+        $sf = $falso.GetSnapshot()
+        $falso.Dispose()
+        $res.InjectedDetected = ($sf.Errors -ge 2)
+        if (-not $res.InjectedDetected) { [void]$problemas.Add(('el error inyectado no se ha detectado (errores: {0})' -f $sf.Errors)) }
+    } catch {
+        [void]$problemas.Add('excepción: ' + $_.Exception.Message)
+    } finally {
+        if ($cpu) { try { $cpu.Dispose() } catch { } }
+        if ($monitor) { try { $monitor.Dispose() } catch { } }
+    }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
+
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
     Write-Host ("Servicios encontrados: {0}" -f $snap.Count)
@@ -4207,6 +5120,30 @@ if ($SelfTest) {
     } else {
         Write-Host 'Servicio SylredAV: no existe'
     }
+    Write-Host ''
+    Write-Host '--- Pruebas: motor de estrés (CPU y monitor) ---'
+    $autoPruebas = Invoke-PruebasCpuSelfCheck -Seconds 2
+    if ($autoPruebas.Engine) {
+        Write-Host ('Motor: compilado {0} en {1:N2} s | SIMD: {2}' -f $autoPruebas.Engine.Ok, $autoPruebas.Engine.Seconds, $autoPruebas.Engine.Simd)
+    }
+    Write-Host ('CPU 2 s (modo normal): {0} hilos | {1} unidades verificadas | errores: {2} | {3}' -f $autoPruebas.Threads, $autoPruebas.Iterations, $autoPruebas.Errors, $autoPruebas.Kernels)
+    Write-Host ('Monitor: {0} muestras | RAM total {1} MB | carga {2} % | temperatura: {3} | frecuencia: {4}' -f $autoPruebas.Samples, $autoPruebas.RamTotalMB, $autoPruebas.CpuPercent, $autoPruebas.TempSource, $autoPruebas.FreqSource)
+    Write-Host ('Error inyectado detectado: {0}' -f $autoPruebas.InjectedDetected)
+    $energiaPruebas = Get-PruebasPowerState
+    Write-Host ('Alimentación: batería {0} | con batería ahora {1}' -f $energiaPruebas.HasBattery, $energiaPruebas.OnBattery)
+    $resumenPruebas = Get-PruebasTemperatureSummary @(
+        [pscustomobject]@{ CpuPercent = 50.0; CpuTemp = [double]::NaN },
+        [pscustomobject]@{ CpuPercent = 100.0; CpuTemp = 60.0 },
+        [pscustomobject]@{ CpuPercent = 90.0; CpuTemp = 70.0 })
+    if (-not ($resumenPruebas.Available -and $resumenPruebas.Min -eq 60 -and $resumenPruebas.Max -eq 70 -and $resumenPruebas.Avg -eq 65 -and $resumenPruebas.CpuMax -eq 100)) {
+        $autoPruebas.Problems = @($autoPruebas.Problems) + 'el resumen de temperaturas no da los valores esperados'
+        $autoPruebas.Ok = $false
+    }
+    if (-not $autoPruebas.Ok) {
+        foreach ($p in @($autoPruebas.Problems)) { Write-Host ('ERROR (Pruebas): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Pruebas: autocomprobación correcta.'
     exit 0
 }
 
@@ -4286,6 +5223,16 @@ $script:form.add_FormClosing({
             $script:statusLabel.Text = 'Espera a que termine la operación en curso...'
         }
         return
+    }
+    if ($script:prRun) {
+        $respuestaPr = [System.Windows.Forms.MessageBox]::Show(
+            "Hay una prueba de estrés en marcha.`n`nSi cierras ahora se detendrá. ¿Cerrar igualmente?",
+            "$script:AppName - confirmar", 'YesNo', 'Question')
+        if ($respuestaPr -ne 'Yes') {
+            $eventArgs.Cancel = $true
+            return
+        }
+        try { Stop-PruebasNow } catch { }
     }
     if ($script:wingetProcess) {
         $respuesta = [System.Windows.Forms.MessageBox]::Show(
@@ -4385,7 +5332,7 @@ $script:tabs = $tabs
 $rootLayout.Controls.Add($tabs, 0, 1)
 
 # Cuatro pestañas principales; cada una contiene sus subpestañas.
-#   Sistema       -> Servicios, Inicio, Drivers
+#   Sistema       -> Servicios, Inicio, Drivers, Pruebas
 #   Optimización  -> Limpieza y mantenimiento, Rendimiento
 #   Programas     -> Instalar, Desinstalar
 #   Protección    -> Seguridad, Antivirus, Puertos, Privacidad, Copias
@@ -16221,6 +17168,631 @@ Add-TabLog $script:pvLog 'Columna Consejo: "Se puede quitar" no afecta al uso no
 Add-TabLog $script:pvLog 'Chrome y Visual Studio Code no admiten este ajuste desde fuera: se desactiva en sus propias opciones.'
 
 
+# ---------------------------------------------------------------------------
+# Pestaña: Pruebas (estrés y diagnóstico del equipo)
+# ---------------------------------------------------------------------------
+# Las pruebas las hace el motor C# (Initialize-PruebasEngine) en sus propios
+# hilos de prioridad baja: la ventana sigue respondiendo y el botón Detener
+# actúa en cualquier momento. Un temporizador lee el estado cada segundo.
+
+$script:prRun = $null
+$script:prLastResult = $null
+$script:prCpuInfo = $null
+$script:prCpuInfoBusy = $false
+$script:prChartOk = $false
+try {
+    Add-Type -AssemblyName System.Windows.Forms.DataVisualization -ErrorAction Stop
+    $script:prChartOk = $true
+} catch {
+    Write-Diag ('Pruebas: gráfica no disponible: ' + $_.Exception.Message)
+}
+
+$tabPruebas = New-Object System.Windows.Forms.TabPage
+$tabPruebas.Text = 'Pruebas'
+$tabPruebas.Padding = New-Object System.Windows.Forms.Padding(8)
+$tabPruebas.UseVisualStyleBackColor = $true
+[void]$script:subSistema.TabPages.Add($tabPruebas)
+
+$prLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$prLayout.Dock = 'Fill'
+$prLayout.ColumnCount = 1
+$prLayout.RowCount = 3
+[void]$prLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
+[void]$prLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
+[void]$prLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$tabPruebas.Controls.Add($prLayout)
+
+$prHeader = New-Object System.Windows.Forms.TableLayoutPanel
+$prHeader.Dock = 'Fill'
+$prHeader.ColumnCount = 2
+$prHeader.RowCount = 1
+[void]$prHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+[void]$prHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$prLayout.Controls.Add($prHeader, 0, 0)
+
+$lblPrInfo = New-Object System.Windows.Forms.Label
+$lblPrInfo.Dock = 'Fill'
+$lblPrInfo.TextAlign = 'MiddleLeft'
+$lblPrInfo.AutoEllipsis = $true
+$lblPrInfo.Text = 'Pruebas de estrés y diagnóstico. No cambian nada del sistema: solo cargan el equipo y comprueban los resultados.'
+$prHeader.Controls.Add($lblPrInfo, 0, 0)
+
+$script:lblPrEquipo = New-Object System.Windows.Forms.Label
+$script:lblPrEquipo.Dock = 'Fill'
+$script:lblPrEquipo.TextAlign = 'MiddleRight'
+$script:lblPrEquipo.AutoEllipsis = $true
+$script:lblPrEquipo.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+$script:lblPrEquipo.Text = 'Leyendo el procesador...'
+$prHeader.Controls.Add($script:lblPrEquipo, 1, 0)
+
+$prButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$prButtons.Dock = 'Fill'
+$prButtons.WrapContents = $false
+$prButtons.FlowDirection = 'LeftToRight'
+$prLayout.Controls.Add($prButtons, 0, 1)
+
+$script:btnPrStart = New-ActionButton 'Iniciar prueba' ([System.Drawing.Color]::FromArgb(0, 120, 215)) ([System.Drawing.Color]::White)
+$prButtons.Controls.Add($script:btnPrStart)
+$script:btnPrStop = New-ActionButton 'Detener' ([System.Drawing.Color]::FromArgb(196, 43, 28)) ([System.Drawing.Color]::White)
+$script:btnPrStop.Enabled = $false
+$prButtons.Controls.Add($script:btnPrStop)
+
+$prTip = New-Object System.Windows.Forms.ToolTip
+$prTip.SetToolTip($script:btnPrStart, 'Pide confirmación y empieza la prueba con la configuración de la izquierda.')
+$prTip.SetToolTip($script:btnPrStop, 'Detiene la prueba en el momento y libera los hilos y la memoria.')
+
+$script:prSplit = New-Object System.Windows.Forms.SplitContainer
+$script:prSplit.Dock = 'Fill'
+$script:prSplit.Orientation = 'Vertical'
+$script:prSplit.SplitterWidth = 6
+$script:prSplit.BackColor = [System.Drawing.Color]::FromArgb(230, 230, 232)
+$prLayout.Controls.Add($script:prSplit, 0, 2)
+
+# --- Panel izquierdo: configuración -------------------------------------------
+$prConfig = New-Object System.Windows.Forms.FlowLayoutPanel
+$prConfig.Dock = 'Fill'
+$prConfig.FlowDirection = 'TopDown'
+$prConfig.WrapContents = $false
+$prConfig.AutoScroll = $true
+$prConfig.BackColor = [System.Drawing.SystemColors]::Control
+$prConfig.Padding = New-Object System.Windows.Forms.Padding(4)
+$script:prSplit.Panel1.Controls.Add($prConfig)
+
+$script:grpPrCpu = New-Object System.Windows.Forms.GroupBox
+$script:grpPrCpu.Text = 'Procesador (CPU)'
+$script:grpPrCpu.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$script:grpPrCpu.Width = 380
+$script:grpPrCpu.Height = 250
+$prConfig.Controls.Add($script:grpPrCpu)
+
+$prCpuTable = New-Object System.Windows.Forms.TableLayoutPanel
+$prCpuTable.Dock = 'Fill'
+$prCpuTable.ColumnCount = 2
+$prCpuTable.RowCount = 4
+[void]$prCpuTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 58)))
+[void]$prCpuTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 42)))
+for ($i = 0; $i -lt 3; $i++) {
+    [void]$prCpuTable.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 32)))
+}
+[void]$prCpuTable.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$script:grpPrCpu.Controls.Add($prCpuTable)
+
+function New-PruebasFieldLabel {
+    param([string]$Text)
+    $etiqueta = New-Object System.Windows.Forms.Label
+    $etiqueta.Text = $Text
+    $etiqueta.Dock = 'Fill'
+    $etiqueta.TextAlign = 'MiddleLeft'
+    $etiqueta.AutoEllipsis = $true
+    return $etiqueta
+}
+
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Modo'), 0, 0)
+$script:cmbPrModo = New-Object System.Windows.Forms.ComboBox
+$script:cmbPrModo.DropDownStyle = 'DropDownList'
+$script:cmbPrModo.Dock = 'Fill'
+$script:prModes = @(Get-PruebasCpuMode)
+foreach ($modoPr in $script:prModes) { [void]$script:cmbPrModo.Items.Add($modoPr.Name) }
+$script:cmbPrModo.SelectedIndex = 1
+$prCpuTable.Controls.Add($script:cmbPrModo, 1, 0)
+
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Duración (minutos)'), 0, 1)
+$script:numPrMinutos = New-Object System.Windows.Forms.NumericUpDown
+$script:numPrMinutos.Minimum = 1
+$script:numPrMinutos.Maximum = 240
+$script:numPrMinutos.Value = 10
+$script:numPrMinutos.Dock = 'Fill'
+$prCpuTable.Controls.Add($script:numPrMinutos, 1, 1)
+
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Parar si la CPU llega a (°C)'), 0, 2)
+$script:numPrTempMax = New-Object System.Windows.Forms.NumericUpDown
+$script:numPrTempMax.Minimum = 60
+$script:numPrTempMax.Maximum = 105
+$script:numPrTempMax.Value = 95
+$script:numPrTempMax.Dock = 'Fill'
+$prCpuTable.Controls.Add($script:numPrTempMax, 1, 2)
+
+$script:lblPrModoDetalle = New-Object System.Windows.Forms.Label
+$script:lblPrModoDetalle.Dock = 'Fill'
+$script:lblPrModoDetalle.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
+$script:lblPrModoDetalle.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
+$prCpuTable.Controls.Add($script:lblPrModoDetalle, 0, 3)
+$prCpuTable.SetColumnSpan($script:lblPrModoDetalle, 2)
+
+$grpPrAviso = New-Object System.Windows.Forms.GroupBox
+$grpPrAviso.Text = 'Antes de empezar'
+$grpPrAviso.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$grpPrAviso.Width = 380
+$grpPrAviso.Height = 220
+$prConfig.Controls.Add($grpPrAviso)
+
+$lblPrAviso = New-Object System.Windows.Forms.Label
+$lblPrAviso.Dock = 'Fill'
+$lblPrAviso.ForeColor = [System.Drawing.Color]::FromArgb(70, 70, 70)
+$lblPrAviso.Text = ("- El procesador trabajará al máximo: el equipo se calentará y los ventiladores sonarán más.{0}" +
+    "- Cierra los programas abiertos y guarda el trabajo.{0}" +
+    "- Si es un portátil, déjalo enchufado.{0}" +
+    "- Cada cálculo se comprueba: un solo error indica que el equipo no es estable.{0}" +
+    "- La temperatura de la CPU solo se ve si el equipo la ofrece sin drivers adicionales (como administrador).") -f [Environment]::NewLine
+$grpPrAviso.Controls.Add($lblPrAviso)
+
+# Ajusta el ancho de los grupos al del panel (el FlowLayoutPanel no estira).
+function Update-PruebasConfigWidth {
+    $ancho = $prConfig.ClientSize.Width - $prConfig.Padding.Horizontal - 8
+    if ($ancho -lt 300) { $ancho = 300 }
+    foreach ($c in $prConfig.Controls) { $c.Width = $ancho }
+}
+$prConfig.add_Resize({ Update-PruebasConfigWidth })
+
+# --- Panel derecho: datos en vivo, gráfica y registro --------------------------
+$prRight = New-Object System.Windows.Forms.TableLayoutPanel
+$prRight.Dock = 'Fill'
+$prRight.ColumnCount = 1
+$prRight.RowCount = 3
+[void]$prRight.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 150)))
+[void]$prRight.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 55)))
+[void]$prRight.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 45)))
+$script:prSplit.Panel2.Controls.Add($prRight)
+
+$grpPrLive = New-Object System.Windows.Forms.GroupBox
+$grpPrLive.Text = 'En vivo'
+$grpPrLive.Dock = 'Fill'
+$grpPrLive.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 6)
+$prRight.Controls.Add($grpPrLive, 0, 0)
+
+$prLiveLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$prLiveLayout.Dock = 'Fill'
+$prLiveLayout.ColumnCount = 4
+$prLiveLayout.RowCount = 4
+for ($i = 0; $i -lt 4; $i++) {
+    [void]$prLiveLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 25)))
+}
+[void]$prLiveLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
+[void]$prLiveLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 22)))
+[void]$prLiveLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+[void]$prLiveLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$grpPrLive.Controls.Add($prLiveLayout)
+
+$script:lblPrEstado = New-Object System.Windows.Forms.Label
+$script:lblPrEstado.Dock = 'Fill'
+$script:lblPrEstado.TextAlign = 'MiddleLeft'
+$script:lblPrEstado.AutoEllipsis = $true
+$script:lblPrEstado.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$script:lblPrEstado.Text = 'Sin pruebas en curso'
+$prLiveLayout.Controls.Add($script:lblPrEstado, 0, 0)
+$prLiveLayout.SetColumnSpan($script:lblPrEstado, 4)
+
+$script:prProgress = New-Object System.Windows.Forms.ProgressBar
+$script:prProgress.Dock = 'Fill'
+$script:prProgress.Minimum = 0
+$script:prProgress.Maximum = 1000
+$prLiveLayout.Controls.Add($script:prProgress, 0, 1)
+$prLiveLayout.SetColumnSpan($script:prProgress, 4)
+
+$script:prValues = @{}
+$prCampos = @(
+    @('Carga', 'Uso de CPU'), @('Mhz', 'Frecuencia'), @('Temp', 'Temperatura CPU'), @('Ram', 'RAM en uso'),
+    @('Unidades', 'Cálculos verificados'), @('Errores', 'Errores de cálculo'), @('Hilos', 'Hilos'), @('Restante', 'Tiempo restante')
+)
+for ($i = 0; $i -lt $prCampos.Count; $i++) {
+    $celda = New-Object System.Windows.Forms.Label
+    $celda.Dock = 'Fill'
+    $celda.TextAlign = 'MiddleLeft'
+    $celda.AutoEllipsis = $true
+    $celda.Tag = $prCampos[$i][1]
+    $celda.Text = ('{0}: -' -f $prCampos[$i][1])
+    $script:prValues[$prCampos[$i][0]] = $celda
+    $prLiveLayout.Controls.Add($celda, ($i % 4), (2 + [math]::Floor($i / 4)))
+}
+
+function Set-PruebasValue {
+    param([string]$Key, [string]$Value, $Color = $null)
+    $celda = $script:prValues[$Key]
+    if (-not $celda) { return }
+    $celda.Text = ('{0}: {1}' -f $celda.Tag, $Value)
+    if ($Color) { $celda.ForeColor = $Color } else { $celda.ForeColor = [System.Drawing.SystemColors]::ControlText }
+}
+
+$grpPrChart = New-Object System.Windows.Forms.GroupBox
+$grpPrChart.Text = 'Carga y temperatura'
+$grpPrChart.Dock = 'Fill'
+$grpPrChart.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
+$prRight.Controls.Add($grpPrChart, 0, 1)
+
+$script:prChart = $null
+if ($script:prChartOk) {
+    try {
+        $script:prChart = New-Object System.Windows.Forms.DataVisualization.Charting.Chart
+        $script:prChart.Dock = 'Fill'
+        $script:prChart.BackColor = [System.Drawing.SystemColors]::Control
+        $areaPr = New-Object System.Windows.Forms.DataVisualization.Charting.ChartArea 'principal'
+        $areaPr.BackColor = [System.Drawing.Color]::White
+        $areaPr.AxisY.Minimum = 0
+        $areaPr.AxisY.Maximum = 110
+        $areaPr.AxisY.Interval = 20
+        $areaPr.AxisY.Title = '% / °C'
+        $areaPr.AxisX.Title = 'segundos'
+        $areaPr.AxisX.Minimum = 0
+        $areaPr.AxisX.MajorGrid.LineColor = [System.Drawing.Color]::FromArgb(230, 230, 230)
+        $areaPr.AxisY.MajorGrid.LineColor = [System.Drawing.Color]::FromArgb(230, 230, 230)
+        $script:prChart.ChartAreas.Add($areaPr)
+        $leyendaPr = New-Object System.Windows.Forms.DataVisualization.Charting.Legend 'leyenda'
+        $leyendaPr.Docking = [System.Windows.Forms.DataVisualization.Charting.Docking]::Top
+        $leyendaPr.BackColor = [System.Drawing.SystemColors]::Control
+        $script:prChart.Legends.Add($leyendaPr)
+        foreach ($defSerie in @(@('carga', 'Carga de CPU (%)', [System.Drawing.Color]::FromArgb(0, 120, 215)), @('temp', 'Temperatura de CPU (°C)', [System.Drawing.Color]::FromArgb(196, 43, 28)))) {
+            $serie = New-Object System.Windows.Forms.DataVisualization.Charting.Series $defSerie[0]
+            $serie.ChartType = [System.Windows.Forms.DataVisualization.Charting.SeriesChartType]::FastLine
+            $serie.LegendText = $defSerie[1]
+            $serie.Color = $defSerie[2]
+            $serie.BorderWidth = 2
+            $script:prChart.Series.Add($serie)
+        }
+        $grpPrChart.Controls.Add($script:prChart)
+    } catch {
+        Write-Diag ('Pruebas: no se pudo crear la gráfica: ' + $_.Exception.Message)
+        $script:prChart = $null
+    }
+}
+if (-not $script:prChart) {
+    $lblPrSinGrafica = New-Object System.Windows.Forms.Label
+    $lblPrSinGrafica.Dock = 'Fill'
+    $lblPrSinGrafica.TextAlign = 'MiddleCenter'
+    $lblPrSinGrafica.Text = 'La gráfica no está disponible en este equipo. Los valores se siguen mostrando arriba y en el registro.'
+    $grpPrChart.Controls.Add($lblPrSinGrafica)
+}
+
+$grpPrLog = New-Object System.Windows.Forms.GroupBox
+$grpPrLog.Text = 'Registro'
+$grpPrLog.Dock = 'Fill'
+$grpPrLog.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$prRight.Controls.Add($grpPrLog, 0, 2)
+
+$prLogLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$prLogLayout.Dock = 'Fill'
+$prLogLayout.ColumnCount = 1
+$prLogLayout.RowCount = 2
+[void]$prLogLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
+[void]$prLogLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$grpPrLog.Controls.Add($prLogLayout)
+
+$prLogButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$prLogButtons.Dock = 'Fill'
+$prLogButtons.FlowDirection = 'RightToLeft'
+$prLogButtons.WrapContents = $false
+$prLogLayout.Controls.Add($prLogButtons, 0, 0)
+$btnPrSave = New-ActionButton 'Guardar registro'
+$prLogButtons.Controls.Add($btnPrSave)
+$btnPrClear = New-ActionButton 'Limpiar'
+$prLogButtons.Controls.Add($btnPrClear)
+
+$script:prLog = New-LogView
+$prLogLayout.Controls.Add($script:prLog, 0, 1)
+
+$script:prTimer = New-Object System.Windows.Forms.Timer
+$script:prTimer.Interval = 1000
+
+# --- Lógica de la pestaña ----------------------------------------------------
+
+function Update-PruebasModeDetail {
+    $indice = $script:cmbPrModo.SelectedIndex
+    if ($indice -ge 0 -and $indice -lt $script:prModes.Count) {
+        $script:lblPrModoDetalle.Text = $script:prModes[$indice].Detail
+    }
+}
+
+function Set-PruebasControlState {
+    param([bool]$Running)
+    $script:btnPrStart.Enabled = -not $Running
+    $script:btnPrStop.Enabled = $Running
+    $script:cmbPrModo.Enabled = -not $Running
+    $script:numPrMinutos.Enabled = -not $Running
+    $script:numPrTempMax.Enabled = -not $Running
+}
+
+function Format-PruebasTime {
+    param([double]$Seconds)
+    if ($Seconds -lt 0) { $Seconds = 0 }
+    $t = [TimeSpan]::FromSeconds([math]::Round($Seconds))
+    if ($t.TotalHours -ge 1) { return ('{0}:{1:mm\:ss}' -f [math]::Floor($t.TotalHours), $t) }
+    return $t.ToString('mm\:ss')
+}
+
+# El procesador se lee en segundo plano la primera vez que se abre la pestaña.
+function Update-PruebasCpuInfo {
+    if ($script:prCpuInfo -or $script:prCpuInfoBusy) { return }
+    $script:prCpuInfoBusy = $true
+    try {
+        Start-BackgroundCall -Name 'Procesador (Pruebas)' -Functions @('Get-PruebasCpuInfo') `
+            -Command 'Get-PruebasCpuInfo' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasCpuInfo $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasCpuInfo $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasCpuInfo {
+    param($Result, [string]$ErrorMessage)
+    $script:prCpuInfoBusy = $false
+    if (-not $Result) {
+        Write-Diag ('Pruebas: procesador no leído: ' + $ErrorMessage)
+        $Result = [pscustomobject]@{ Name = 'Procesador'; Cores = 0; Logical = [Environment]::ProcessorCount; MaxMhz = 0 }
+    }
+    $script:prCpuInfo = $Result
+    $texto = [string]$Result.Name
+    if ($Result.Cores -gt 0) { $texto += (' · {0} núcleos, {1} hilos' -f $Result.Cores, $Result.Logical) } else { $texto += (' · {0} hilos' -f $Result.Logical) }
+    if ($Result.MaxMhz -gt 0) { $texto += (' · {0} MHz' -f $Result.MaxMhz) }
+    $energia = Get-PruebasPowerState
+    if ($energia.HasBattery) {
+        if ($energia.OnBattery) { $texto += ' · CON BATERÍA' } else { $texto += ' · enchufado' }
+    }
+    $script:lblPrEquipo.Text = $texto
+}
+
+function Start-PruebasRun {
+    if ($script:prRun) { return }
+    $modo = $script:prModes[$script:cmbPrModo.SelectedIndex]
+    $minutos = [int]$script:numPrMinutos.Value
+    $limite = [int]$script:numPrTempMax.Value
+
+    $energia = Get-PruebasPowerState
+    if ($energia.OnBattery) {
+        $carga = ''
+        if ($null -ne $energia.Percent) { $carga = (' ({0} %)' -f $energia.Percent) }
+        $respuesta = [System.Windows.Forms.MessageBox]::Show(
+            ("El portátil está funcionando con batería{0}.`n`nCon batería Windows limita el procesador y la prueba no es representativa; además la batería se gastará muy rápido.`n`nLo recomendable es enchufarlo y volver a pulsar Iniciar.`n`n¿Quieres empezar igualmente con batería?" -f $carga),
+            "$script:AppName - prueba con batería", 'YesNo', 'Warning', 'Button2')
+        if ($respuesta -ne 'Yes') {
+            Add-TabLog $script:prLog 'Prueba no iniciada: el portátil funciona con batería.' 'WARN'
+            return
+        }
+        Add-TabLog $script:prLog 'Se inicia la prueba con batería por decisión del técnico.' 'WARN'
+    }
+
+    $confirmacion = [System.Windows.Forms.MessageBox]::Show(
+        ("Vas a iniciar la prueba de procesador en modo {0} durante {1} minutos.`n`n- El procesador trabajará al máximo: el equipo se calentará y hará más ruido.`n- Cierra los programas abiertos y guarda el trabajo.`n- Si es un portátil, déjalo enchufado.`n- Se detendrá sola si la CPU llega a {2} °C (si el equipo ofrece la temperatura).`n- Puedes pararla en cualquier momento con «Detener».`n`n¿Empezar la prueba?" -f $modo.Name, $minutos, $limite),
+        "$script:AppName - prueba de estrés", 'YesNo', 'Warning', 'Button2')
+    if ($confirmacion -ne 'Yes') { return }
+
+    Show-BusyBanner 'Preparando el motor de pruebas...'
+    try {
+        $motor = Initialize-PruebasEngine
+    } finally {
+        Hide-BusyBanner
+        $script:statusLabel.Text = 'Listo'
+    }
+    if (-not $motor.Ok) {
+        Add-TabLog $script:prLog ('No se pudo preparar el motor de pruebas: {0}' -f $motor.Error) 'ERROR'
+        [void][System.Windows.Forms.MessageBox]::Show(
+            ("No se pudo preparar el motor de pruebas.`n`n{0}`n`nDetalle en: {1}" -f $motor.Error, $script:DiagFile),
+            "$script:AppName - pruebas", 'OK', 'Error')
+        return
+    }
+
+    $mhz = 0
+    if ($script:prCpuInfo) { $mhz = [double]$script:prCpuInfo.MaxMhz }
+    $cpu = $null
+    $monitor = $null
+    try {
+        $cpu = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @([int]$modo.Id, 0)
+        $monitor = New-Object WinTaller.Pruebas.SystemMonitor -ArgumentList @(1000, [double]$mhz)
+        $monitor.CpuTempLimit = [double]$limite
+        $monitor.Guard($cpu)
+        $monitor.Start()
+        $cpu.Start([double]($minutos * 60))
+    } catch {
+        if ($cpu) { try { $cpu.Dispose() } catch { } }
+        if ($monitor) { try { $monitor.Dispose() } catch { } }
+        Add-TabLog $script:prLog ('No se pudo iniciar la prueba: {0}' -f $_.Exception.Message) 'ERROR'
+        Write-Diag ('ERROR al iniciar la prueba de CPU: ' + $_.Exception.ToString())
+        return
+    }
+
+    $script:prRun = [pscustomobject]@{
+        Cpu = $cpu; Monitor = $monitor; Started = Get-Date; Mode = $modo.Name; Minutes = $minutos
+        Limit = $limite; OnBattery = $energia.OnBattery; LoggedErrors = 0; TempChecked = $false
+        StopRequested = $false
+    }
+    if ($script:prChart) {
+        foreach ($serie in $script:prChart.Series) { $serie.Points.Clear() }
+        $script:prChart.ChartAreas[0].AxisX.Maximum = [double]::NaN
+    }
+    $script:prProgress.Value = 0
+    Set-PruebasValue 'Errores' '0'
+    Set-PruebasControlState -Running $true
+    Add-TabLog $script:prLog ('Prueba de CPU iniciada: modo {0}, {1} min, {2} hilos ({3}). Parada automática a {4} °C.' -f $modo.Name, $minutos, $cpu.ThreadCount, $cpu.KernelNames, $limite) 'STEP'
+    if (-not $motor.Simd) { Add-TabLog $script:prLog 'La prueba vectorial (SIMD) no está disponible en este equipo: se usan coma flotante y enteros.' }
+    $script:statusLabel.Text = 'Prueba de CPU en marcha...'
+    Step-PruebasRun
+    $script:prTimer.Start()
+}
+
+function Stop-PruebasRun {
+    param([string]$Reason = 'detenida por el técnico')
+    $run = $script:prRun
+    if (-not $run -or $run.StopRequested) { return }
+    $run.StopRequested = $true
+    $script:btnPrStop.Enabled = $false
+    $run.Cpu.Stop($Reason)
+    Add-TabLog $script:prLog 'Deteniendo la prueba...' 'WARN'
+}
+
+# Llamado por el temporizador cada segundo mientras hay una prueba en marcha.
+function Step-PruebasRun {
+    $run = $script:prRun
+    if (-not $run) {
+        $script:prTimer.Stop()
+        return
+    }
+    $s = $run.Cpu.GetSnapshot()
+    $m = $run.Monitor.Current
+
+    $restante = $s.DurationSeconds - $s.ElapsedSeconds
+    if ($s.State -eq 'Preparando') {
+        $script:lblPrEstado.Text = 'Preparando: calculando los resultados de referencia...'
+    } else {
+        $script:lblPrEstado.Text = ('CPU · modo {0} · {1} · {2} de {3}' -f $s.ModeName, $s.State, (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds))
+    }
+    if ($s.DurationSeconds -gt 0) {
+        $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / $s.DurationSeconds) * 1000))
+    }
+    Set-PruebasValue 'Restante' (Format-PruebasTime $restante)
+    Set-PruebasValue 'Hilos' ([string]$s.Threads)
+    Set-PruebasValue 'Unidades' ('{0:N0}' -f $s.Iterations)
+    if ($s.Errors -gt 0) {
+        Set-PruebasValue 'Errores' ('{0:N0}' -f $s.Errors) ([System.Drawing.Color]::FromArgb(196, 43, 28))
+    } else {
+        Set-PruebasValue 'Errores' '0' ([System.Drawing.Color]::FromArgb(0, 120, 0))
+    }
+
+    if ($m) {
+        Set-PruebasValue 'Carga' ('{0:N0} %' -f $m.CpuPercent)
+        if ([double]::IsNaN($m.CpuMhz)) { Set-PruebasValue 'Mhz' 'no disponible' } else { Set-PruebasValue 'Mhz' ('{0:N0} MHz' -f $m.CpuMhz) }
+        if ([double]::IsNaN($m.CpuTemp)) {
+            Set-PruebasValue 'Temp' 'no disponible'
+        } else {
+            $colorTemp = $null
+            if ($m.CpuTemp -ge ($run.Limit - 10)) { $colorTemp = [System.Drawing.Color]::FromArgb(196, 43, 28) }
+            Set-PruebasValue 'Temp' ('{0:N1} °C' -f $m.CpuTemp) $colorTemp
+        }
+        if ($m.RamTotalMB -gt 0) {
+            Set-PruebasValue 'Ram' ('{0:N1} de {1:N1} GB' -f ($m.RamUsedMB / 1024), ($m.RamTotalMB / 1024))
+        }
+        if ($script:prChart -and $s.State -ne 'Preparando') {
+            $x = [math]::Round($s.ElapsedSeconds)
+            [void]$script:prChart.Series['carga'].Points.AddXY($x, [math]::Round($m.CpuPercent, 1))
+            if (-not [double]::IsNaN($m.CpuTemp)) { [void]$script:prChart.Series['temp'].Points.AddXY($x, $m.CpuTemp) }
+        }
+    }
+
+    # Avisa una vez si no hay temperatura: la parada automática no podrá actuar.
+    if (-not $run.TempChecked -and $s.ElapsedSeconds -ge 5) {
+        $run.TempChecked = $true
+        if ($run.Monitor.TemperatureSource -eq 'no disponible') {
+            $nota = 'Temperatura de CPU no disponible en este equipo sin sensores adicionales: la parada automática por temperatura no puede actuar. Vigila el equipo.'
+            if (-not $script:IsAdmin) { $nota += ' Sin permisos de administrador Windows no deja leerla.' }
+            Add-TabLog $script:prLog $nota 'WARN'
+        } else {
+            Add-TabLog $script:prLog ('Temperatura: {0}.' -f $run.Monitor.TemperatureSource)
+        }
+    }
+
+    # Errores nuevos al registro (con su detalle, hasta los primeros 25).
+    if ($s.Errors -gt $run.LoggedErrors) {
+        $detalles = @($s.ErrorDetails)
+        for ($i = [int][math]::Min($run.LoggedErrors, $detalles.Count); $i -lt $detalles.Count; $i++) {
+            Add-TabLog $script:prLog ('Error de cálculo: {0}' -f $detalles[$i]) 'ERROR'
+        }
+        if ($s.Errors -gt $detalles.Count -and $run.LoggedErrors -lt $detalles.Count) {
+            Add-TabLog $script:prLog 'Hay más errores; solo se detallan los primeros.' 'ERROR'
+        }
+        $run.LoggedErrors = $s.Errors
+    }
+
+    if ($s.Finished) { Complete-PruebasRun }
+}
+
+function Complete-PruebasRun {
+    $run = $script:prRun
+    if (-not $run) { return }
+    $script:prTimer.Stop()
+    $s = $run.Cpu.GetSnapshot()
+    try { $run.Monitor.Stop() } catch { }
+    $historial = @($run.Monitor.GetHistory())
+    $temps = Get-PruebasTemperatureSummary $historial
+
+    $resultado = 'Correcta'
+    if ($s.Errors -gt 0) { $resultado = 'Con errores' }
+    elseif ($s.State -eq 'Error') { $resultado = 'Fallo de la prueba' }
+    elseif ($s.State -eq 'Detenida') { $resultado = 'Detenida' }
+    $motivo = [string]$s.StopReason
+
+    $script:prLastResult = [pscustomobject]@{
+        Test = 'CPU'; Mode = $s.ModeName; Threads = $s.Threads; Kernels = $s.Kernels
+        Started = $run.Started; Ended = Get-Date; PlannedSeconds = $s.DurationSeconds
+        Seconds = [math]::Round($s.ElapsedSeconds, 0); Iterations = $s.Iterations; Errors = $s.Errors
+        ErrorDetails = @($s.ErrorDetails); Result = $resultado; StopReason = $motivo
+        Temperature = $temps; TempLimit = $run.Limit; TempSource = $run.Monitor.TemperatureSource
+        FrequencySource = $run.Monitor.FrequencySource; OnBattery = $run.OnBattery
+        Samples = $historial
+    }
+
+    try { $run.Cpu.Dispose() } catch { }
+    try { $run.Monitor.Dispose() } catch { }
+    $script:prRun = $null
+    Set-PruebasControlState -Running $false
+    $script:statusLabel.Text = 'Listo'
+    $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / [math]::Max(1, $s.DurationSeconds)) * 1000))
+
+    $textoTemp = 'temperatura de CPU no disponible'
+    if ($temps.Available) { $textoTemp = ('temperatura mín. {0} °C · media {1} °C · máx. {2} °C' -f $temps.Min, $temps.Avg, $temps.Max) }
+    $resumen = ('Prueba de CPU {0}: {1} de {2} · {3:N0} cálculos verificados · {4:N0} errores · carga media {5} % · {6}.' -f $resultado.ToLower(), (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds), $s.Iterations, $s.Errors, $temps.CpuAvg, $textoTemp)
+    $nivel = 'OK'
+    if ($resultado -eq 'Con errores' -or $resultado -eq 'Fallo de la prueba') { $nivel = 'ERROR' }
+    elseif ($resultado -eq 'Detenida') { $nivel = 'WARN' }
+    Add-TabLog $script:prLog $resumen $nivel
+    if ($motivo -and $resultado -ne 'Correcta') { Add-TabLog $script:prLog ('Motivo: {0}' -f $motivo) $nivel }
+    if ($s.Errors -gt 0) {
+        Add-TabLog $script:prLog 'Un error de cálculo indica que el procesador (o su alimentación, refrigeración o ajustes de BIOS/overclock) no es estable.' 'ERROR'
+    }
+    $script:lblPrEstado.Text = ('Última prueba: CPU {0} · {1}' -f $resultado.ToLower(), (Get-Date).ToString('HH:mm'))
+    Write-Diag ('Pruebas: ' + $resumen)
+}
+
+# Al cerrar la ventana: detiene la prueba y espera a que terminen los hilos.
+function Stop-PruebasNow {
+    $run = $script:prRun
+    if (-not $run) { return }
+    try { $script:prTimer.Stop() } catch { }
+    try { $run.Cpu.Stop('ventana cerrada') } catch { }
+    try { [void]$run.Cpu.WaitForExit(5000) } catch { }
+    try { $run.Monitor.Stop() } catch { }
+    try { $run.Cpu.Dispose() } catch { }
+    try { $run.Monitor.Dispose() } catch { }
+    $script:prRun = $null
+    Write-Diag 'Pruebas: prueba detenida al cerrar la ventana.'
+}
+
+$script:cmbPrModo.add_SelectedIndexChanged({ Update-PruebasModeDetail })
+$script:btnPrStart.add_Click({
+    try { Start-PruebasRun } catch {
+        Add-TabLog $script:prLog ('Error al iniciar la prueba: {0}' -f $_.Exception.Message) 'ERROR'
+        Write-Diag ('ERROR en Start-PruebasRun: ' + $_.Exception.ToString())
+    }
+})
+$script:btnPrStop.add_Click({ Stop-PruebasRun })
+$script:prTimer.add_Tick({
+    try { Step-PruebasRun } catch {
+        Write-Diag ('ERROR en Step-PruebasRun: ' + $_.Exception.ToString())
+    }
+})
+$btnPrSave.add_Click({ Save-LogBox $script:prLog 'registro_pruebas' })
+$btnPrClear.add_Click({ $script:prLog.Clear() })
+
+Update-PruebasModeDetail
+Add-TabLog $script:prLog 'Elige el modo y la duración y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
+
+
 # TabPages.Insert no funciona antes de que el control exista en pantalla, así
 # que el orden definitivo de las subpestañas se fija aquí con Clear + AddRange.
 function Set-SubTabOrder {
@@ -16234,7 +17806,7 @@ function Set-SubTabOrder {
         $Control.ResumeLayout()
     }
 }
-Set-SubTabOrder $script:subSistema    @($tabServices, $tabInicio, $tabDrivers)
+Set-SubTabOrder $script:subSistema    @($tabServices, $tabInicio, $tabDrivers, $tabPruebas)
 Set-SubTabOrder $script:subOptim      @($tabOptimize, $tabEquipo)
 Set-SubTabOrder $script:subProgramas  @($tabPrograms, $tabUninstall)
 Set-SubTabOrder $script:subProteccion @($tabSeguridad, $tabAntivirus, $tabPuertos, $tabPrivacidad, $tabCopias)
@@ -16551,6 +18123,18 @@ function Invoke-TabActivated {
         } catch { }
         # Si aún no se ha leído, la lectura va en segundo plano con su cartel.
         Update-DriverTab
+        return
+    }
+
+    if ($Page -eq $tabPruebas) {
+        try {
+            $script:prSplit.Panel1MinSize = 340
+            $script:prSplit.Panel2MinSize = 420
+            $script:prSplit.SplitterDistance = 400
+        } catch { }
+        Update-PruebasConfigWidth
+        # El procesador se lee en segundo plano (ver Update-PruebasCpuInfo).
+        Update-PruebasCpuInfo
         return
     }
 
@@ -17315,6 +18899,26 @@ if ($UiSmokeTest) {
         Write-Host "Captura de privacidad: $outPv"
     } catch {
         Write-Host ('ERROR al probar la pestaña Privacidad: {0}' -f $_.Exception.Message)
+    }
+
+    # Subpestaña Pruebas (no lanza ninguna prueba de estrés)
+    try {
+        Select-AppTab $tabPruebas
+        for ($i = 0; $i -lt 10; $i++) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 40
+        }
+        Write-Host ('Pruebas: {0}' -f $script:lblPrEquipo.Text)
+        Write-Host ('Modos de CPU: {0} (elegido {1}) | gráfica: {2} | botones: iniciar {3}, detener {4}' -f $script:cmbPrModo.Items.Count, $script:cmbPrModo.Text, [bool]$script:prChart, $script:btnPrStart.Enabled, $script:btnPrStop.Enabled)
+        Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupo CPU {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
+        $bmpPr = New-Object System.Drawing.Bitmap($script:form.Width, $script:form.Height)
+        $script:form.DrawToBitmap($bmpPr, (New-Object System.Drawing.Rectangle(0, 0, $script:form.Width, $script:form.Height)))
+        $outPr = Join-Path $env:TEMP 'wintaller_pruebas.png'
+        $bmpPr.Save($outPr, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmpPr.Dispose()
+        Write-Host "Captura de pruebas: $outPr"
+    } catch {
+        Write-Host ('ERROR al probar la pestaña Pruebas: {0}' -f $_.Exception.Message)
     }
 
     Select-AppTab $tabServices

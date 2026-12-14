@@ -29,7 +29,7 @@ Desde la versión 2.0 hay **4 pestañas principales**, cada una con sus subpesta
 
 | Pestaña | Subpestañas |
 |---|---|
-| **Sistema** | Servicios · Inicio · Drivers |
+| **Sistema** | Servicios · Inicio · Drivers · Pruebas |
 | **Optimización** | Limpieza y mantenimiento · Rendimiento |
 | **Programas** | Instalar · Desinstalar |
 | **Protección** | Seguridad · Antivirus · Puertos · Privacidad · Copias |
@@ -327,6 +327,38 @@ Recomendación: usa primero **Buscar en Windows Update** (es lo más seguro y no
 
 ---
 
+## Sistema › Pruebas (estrés y diagnóstico)
+
+Pruebas de estrés para comprobar si un equipo es **estable** antes de entregarlo o cuando da fallos raros (bloqueos, reinicios, pantallazos azules). Están programadas desde cero para WinTaller y no cambian nada del sistema: ni planes de energía, ni BIOS, ni servicios. Solo cargan el equipo y comprueban los resultados.
+
+> Esta primera versión incluye la **prueba de procesador (CPU)**. Las pruebas de memoria, disco, estabilidad del sistema, la prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
+
+### Prueba de procesador (CPU)
+
+Pone a trabajar los hilos del procesador con cálculos de coma flotante, enteros y, si el equipo lo permite, vectoriales (SIMD). **Cada cálculo se compara con un resultado de referencia**: si alguno no coincide, se cuenta como **error de cálculo**. Basta un solo error para saber que el procesador no es estable (por calor, alimentación, overclock o ajustes de la BIOS), aunque el equipo no llegue a colgarse.
+
+| Opción | Qué hace |
+|---|---|
+| **Modo Ligero** | La mitad de los hilos. Para una primera comprobación o equipos con poca refrigeración. |
+| **Modo Normal** | Todos los hilos: coma flotante, enteros y vectorial. Es la prueba de estabilidad recomendada. |
+| **Modo Máximo** | Todos los hilos con datos grandes que cargan también las cachés y la memoria. Es la que más calienta. |
+| **Duración** | De 1 a 240 minutos (10 por defecto). |
+| **Parar si la CPU llega a** | Límite de temperatura para la parada automática (95 °C por defecto). |
+
+Mientras dura la prueba se ve en vivo el uso y la frecuencia de la CPU, la temperatura, la RAM en uso, los cálculos verificados, los errores, los hilos y el tiempo restante, con una gráfica de carga y temperatura. Al terminar, el registro muestra el resultado (correcta, con errores o detenida), la temperatura mínima, media y máxima y el motivo si se ha parado antes.
+
+Seguridad:
+
+- Antes de empezar pide **confirmación** y recuerda cerrar los programas y enchufar el portátil.
+- Si es un portátil **funcionando con batería**, avisa y no empieza salvo que lo confirmes expresamente.
+- **Detener** para la prueba en el momento. Los hilos de la prueba tienen prioridad baja, así que la ventana siempre responde.
+- **Parada automática** si la temperatura de la CPU llega al límite. El motivo queda en el registro.
+- Si cierras WinTaller con una prueba en marcha, pide confirmación y la detiene antes de cerrar.
+
+**Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. La frecuencia se calcula con el contador de rendimiento de Windows.
+
+---
+
 ## Protección › Copias (carpetas o imagen del sistema)
 
 Sirve para poner a salvo tus datos antes de tocar nada, o para tener una imagen de Windows de la que restaurar. Usa solo herramientas incluidas en Windows: **robocopy** para carpetas y **wbadmin** para la imagen completa.
@@ -553,7 +585,7 @@ C:\ProgramData\WinTaller\   (solo SYSTEM y Administradores)
 ### Opciones internas de diagnóstico
 
 ```powershell
-# Comprobar que el script carga y leer servicios
+# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU)
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1 -SelfTest
 
 # Abrir la interfaz, comprobar el diseño y cerrar (para pruebas)
