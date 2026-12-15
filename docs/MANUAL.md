@@ -331,7 +331,7 @@ Recomendación: usa primero **Buscar en Windows Update** (es lo más seguro y no
 
 Pruebas de estrés para comprobar si un equipo es **estable** antes de entregarlo o cuando da fallos raros (bloqueos, reinicios, pantallazos azules). Están programadas desde cero para WinTaller y no cambian nada del sistema: ni planes de energía, ni BIOS, ni servicios. Solo cargan el equipo y comprueban los resultados.
 
-Ahora incluye la **prueba de procesador (CPU)** y la **prueba de memoria RAM**. Marca las que quieras con su casilla **Incluir**: se hacen **una detrás de otra** y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. Las pruebas de disco, estabilidad del sistema, la prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
+Ahora incluye la **prueba de procesador (CPU)**, la **prueba de memoria RAM** y la **prueba de disco**. Marca las que quieras con su casilla **Incluir**: se hacen **una detrás de otra** y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. La revisión de estabilidad del sistema, la prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
 
 ### Prueba de procesador (CPU)
 
@@ -355,7 +355,7 @@ Seguridad:
 - **Parada automática** si la temperatura de la CPU llega al límite. El motivo queda en el registro.
 - Si cierras WinTaller con una prueba en marcha, pide confirmación y la detiene antes de cerrar.
 
-**Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. Muchas placas devuelven por ACPI un **valor fijo** que no es real (por ejemplo, 27,8 °C o 29,8 °C todo el rato): si la temperatura no cambia ni medio grado con la CPU al máximo, WinTaller lo avisa en el registro y la marca como **no fiable** en el resumen. La frecuencia se calcula con el contador de rendimiento de Windows.
+**Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. Muchas placas devuelven por ACPI un **valor fijo** que no es real (por ejemplo, 27,8 °C o 29,8 °C todo el rato): si la temperatura no cambia ni medio grado con el procesador cargado, WinTaller lo avisa en el registro y la marca como **no fiable** en el resumen. Una vez detectado, lo recuerda mientras siga abierto, también en las pruebas de memoria y disco. La frecuencia se calcula con el contador de rendimiento de Windows.
 
 ### Prueba de memoria RAM
 
@@ -372,6 +372,30 @@ Reserva una parte de la **memoria libre** y la recorre una y otra vez con **8 pa
 - Un error de memoria apunta a un módulo defectuoso o mal asentado, o a ajustes de memoria inestables (perfiles XMP/EXPO, frecuencia o voltaje).
 
 > **Importante:** desde Windows solo se puede probar la memoria que el sistema deja libre. Esta prueba **no sustituye a una prueba de memoria desde el arranque**, fuera de Windows, que recorre toda la RAM. Si hay sospechas fundadas de fallo de memoria, haz también esa prueba.
+
+### Prueba de disco
+
+Mide la velocidad real de la unidad elegida **sin la caché de Windows** (cada lectura y escritura va directamente al disco) y comprueba que los datos se guardan bien. Usa un **archivo temporal** de prueba y no toca los archivos que ya hay en la unidad.
+
+| Fase | Qué mide |
+|---|---|
+| **Escritura y lectura secuencial** | Bloques de 1 MB recorriendo todo el archivo, en MB/s. Es la velocidad de copiar archivos grandes. |
+| **Escritura y lectura aleatoria 4K (1 hilo)** | Bloques de 4 KB en posiciones al azar, uno detrás de otro, en MB/s e IOPS. Es lo que más se nota al arrancar Windows y abrir programas. |
+| **Escritura y lectura aleatoria 4K (8 hilos)** | Igual, con 8 peticiones a la vez. Muestra lo que da el disco con carga (en un SSD sube mucho; en un disco duro, poco). |
+
+Cada fase aleatoria dura 10 segundos. Todo lo escrito lleva un contenido conocido, y cada bloque de 4 KB lleva además su propia posición. **Cada lectura se verifica**: un dato distinto del escrito, o un fallo de lectura o escritura, se cuenta como **error de disco**.
+
+| Opción | Qué hace |
+|---|---|
+| **Unidad** | Discos fijos y extraíbles con letra. La del sistema aparece primero. |
+| **Archivo de prueba** | De 1 a 32 GB (1 GB por defecto). Antes de empezar se comprueba que caben el archivo y 1 GB de margen. |
+| **Parar si el disco llega a** | Límite de temperatura del disco para la parada automática (70 °C por defecto). |
+
+- En la unidad del sistema el archivo va a la carpeta **TEMP** del usuario; en las demás, a `X:\WinTaller-Pruebas`, que se quita al terminar si queda vacía. Si esa carpeta fuera un enlace a otra ubicación, la prueba no se hace.
+- El archivo se abre con **«borrar al cerrar»**: desaparece siempre, aunque la prueba se detenga, falle o se cierre WinTaller. Si por algo no se pudiera borrar, el registro avisa con su ruta.
+- Al empezar se muestra en el registro la **salud SMART** de todos los discos: estado, temperatura, horas encendido, desgaste y errores de lectura sin corregir.
+- Mientras dura, se lee la **temperatura del disco** cada 15 segundos y se ve junto a la de la CPU. Para eso, y para las horas y el desgaste, hace falta abrir WinTaller **como administrador**.
+- Al terminar, el registro muestra la velocidad de cada fase.
 
 ---
 
@@ -601,7 +625,7 @@ C:\ProgramData\WinTaller\   (solo SYSTEM y Administradores)
 ### Opciones internas de diagnóstico
 
 ```powershell
-# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU)
+# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM y disco)
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1 -SelfTest
 
 # Abrir la interfaz, comprobar el diseño y cerrar (para pruebas)

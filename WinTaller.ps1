@@ -4145,12 +4145,13 @@ return [pscustomobject]$res
 # El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
 # antes de -SelfTest, para que la autocomprobación pueda probarlo.
 $script:PruebasEngineSource = @'
-// Motor de pruebas de WinTaller (CPU, memoria RAM y monitor del sistema).
+// Motor de pruebas de WinTaller (CPU, memoria RAM, disco y monitor del sistema).
 // Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
 // Windows PowerShell 5.1). Sin código de terceros.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -5216,6 +5217,522 @@ namespace WinTaller.Pruebas
             WaitForExit(15000);
         }
     }
+
+    public sealed class DiskPhaseResult
+    {
+        public string Name;
+        public double MBps;
+        public double Iops;
+        public double Seconds;
+        public long Bytes;
+        public long Operations;
+        public bool Completed;
+        public bool Random;
+        public int Threads;
+    }
+
+    public sealed class DiskSnapshot
+    {
+        public string State;          // Preparada, Preparando, En marcha, Terminada, Detenida, Error
+        public bool Finished;
+        public double ElapsedSeconds;
+        public string Phase;
+        public int PhaseIndex;
+        public int PhaseCount;
+        public double PhaseProgress;
+        public double Progress;
+        public double CurrentMBps;
+        public long Errors;
+        public string[] ErrorDetails;
+        public string StopReason;
+        public DiskPhaseResult[] Results;
+        public string FilePath;
+        public long FileBytes;
+        public bool FileDeleted;
+    }
+
+    // Prueba de velocidad del disco sin caché de Windows: escritura y lectura
+    // secuencial (bloques de 1 MB) y aleatoria de 4 KB con 1 y 8 hilos. Todo lo
+    // que se escribe lleva un contenido conocido y cada lectura se verifica.
+    // El archivo temporal se abre con «borrar al cerrar»: desaparece aunque la
+    // prueba se cancele, falle o se cierre el programa.
+    public sealed class DiskBench : IStressTest, IDisposable
+    {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
+        private const uint CREATE_NEW = 1, OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
+        private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+        private const uint FILE_FLAG_DELETE_ON_CLOSE = 0x04000000;
+        private const uint MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 0x04;
+        private const int SeqBlock = 1048576;
+        private const int RandBlock = 4096;
+        private const long Magic = 0x5754414C4C455221L;   // marca de WinTaller en cada bloque de 4 KB
+        private const int MaxErrorDetails = 25;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(Microsoft.Win32.SafeHandles.SafeFileHandle handle, IntPtr buffer, uint count, out uint done, ref NativeOverlapped overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(Microsoft.Win32.SafeHandles.SafeFileHandle handle, IntPtr buffer, uint count, out uint done, ref NativeOverlapped overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint type, uint protect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool VirtualFree(IntPtr address, UIntPtr size, uint type);
+
+        private readonly string folder;
+        private readonly long fileBytes;
+        private readonly double randomSeconds;
+        private readonly long[] pattern = new long[SeqBlock / 8];
+        private readonly object sync = new object();
+        private readonly List<string> errorDetails = new List<string>();
+        private readonly List<DiskPhaseResult> results = new List<DiskPhaseResult>();
+        private readonly Stopwatch watch = new Stopwatch();
+        private readonly Stopwatch phaseWatch = new Stopwatch();
+        private readonly string[] phaseNames = new string[] {
+            "Escritura secuencial", "Escritura aleatoria 4K (1 hilo)", "Escritura aleatoria 4K (8 hilos)",
+            "Lectura secuencial", "Lectura aleatoria 4K (1 hilo)", "Lectura aleatoria 4K (8 hilos)" };
+        private Thread coordinator;
+        private Microsoft.Win32.SafeHandles.SafeFileHandle mainHandle;
+        private string filePath;
+        private bool createdFolder;
+        private volatile bool cancel;
+        private volatile bool running;
+        private volatile bool finished;
+        private volatile bool fileDeleted;
+        private int injectFaults;
+        private long errors;
+        private long phaseBytes;
+        private long phaseTargetBytes;
+        private int phaseIndex = -1;
+        private string state = "Preparada";
+        private string stopReason = "";
+
+        public DiskBench(string folder, long fileBytes, double randomSeconds)
+        {
+            if (string.IsNullOrEmpty(folder)) { throw new ArgumentNullException("folder"); }
+            if (fileBytes < 16L * SeqBlock) { throw new ArgumentOutOfRangeException("fileBytes"); }
+            this.folder = folder;
+            this.fileBytes = (fileBytes / SeqBlock) * SeqBlock;
+            this.randomSeconds = Math.Max(1.0, randomSeconds);
+            Random r = new Random(0x5754);
+            byte[] b = new byte[SeqBlock];
+            r.NextBytes(b);
+            Buffer.BlockCopy(b, 0, pattern, 0, SeqBlock);
+        }
+
+        public bool IsRunning { get { return running; } }
+        public string FilePath { get { return filePath; } }
+        public string[] PhaseNames { get { return (string[])phaseNames.Clone(); } }
+
+        public void Start()
+        {
+            lock (sync)
+            {
+                if (running || coordinator != null) { throw new InvalidOperationException("La prueba ya se ha iniciado."); }
+                running = true;
+                state = "Preparando";
+            }
+            coordinator = new Thread(Coordinate);
+            coordinator.IsBackground = true;
+            coordinator.Name = "WinTaller disco";
+            coordinator.Priority = ThreadPriority.BelowNormal;
+            coordinator.Start();
+        }
+
+        public void Stop(string reason)
+        {
+            lock (sync)
+            {
+                if (!running) { return; }
+                if (string.IsNullOrEmpty(stopReason)) { stopReason = reason ?? ""; }
+            }
+            cancel = true;
+        }
+
+        // Solo para la autocomprobación: cambia un byte de lo leído antes de
+        // verificarlo, para comprobar que la diferencia se detecta.
+        public void InjectFault(int count)
+        {
+            Interlocked.Exchange(ref injectFaults, Math.Max(0, count));
+        }
+
+        public bool WaitForExit(int milliseconds)
+        {
+            Thread t = coordinator;
+            if (t == null) { return true; }
+            return t.Join(milliseconds);
+        }
+
+        private void AddError(string detail)
+        {
+            Interlocked.Increment(ref errors);
+            lock (sync) { if (errorDetails.Count < MaxErrorDetails) { errorDetails.Add(detail); } }
+        }
+
+        private Microsoft.Win32.SafeHandles.SafeFileHandle Open(bool create)
+        {
+            uint flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH;
+            if (create) { flags |= FILE_FLAG_DELETE_ON_CLOSE; }
+            Microsoft.Win32.SafeHandles.SafeFileHandle h = CreateFile(filePath, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero,
+                create ? CREATE_NEW : OPEN_EXISTING, flags, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                int codigo = Marshal.GetLastWin32Error();
+                h.Dispose();
+                throw new System.ComponentModel.Win32Exception(codigo);
+            }
+            return h;
+        }
+
+        private static IntPtr Alloc(int bytes)
+        {
+            IntPtr p = VirtualAlloc(IntPtr.Zero, new UIntPtr((uint)bytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (p == IntPtr.Zero) { throw new OutOfMemoryException("No se pudo reservar el búfer alineado del disco."); }
+            return p;
+        }
+
+        private static void Free(IntPtr p)
+        {
+            if (p != IntPtr.Zero) { VirtualFree(p, UIntPtr.Zero, MEM_RELEASE); }
+        }
+
+        private static NativeOverlapped At(long offset)
+        {
+            NativeOverlapped o = new NativeOverlapped();
+            o.OffsetLow = unchecked((int)(offset & 0xFFFFFFFFL));
+            o.OffsetHigh = unchecked((int)(offset >> 32));
+            return o;
+        }
+
+        // Contenido conocido de cualquier zona del archivo: el patrón aleatorio
+        // de 1 MB, con la primera palabra de cada bloque de 4 KB sustituida por
+        // su propia posición (así se detecta un bloque escrito en otro sitio).
+        private void Prepare(IntPtr buffer, long offset, int length)
+        {
+            int inicio = (int)((offset % SeqBlock) / 8);
+            Marshal.Copy(pattern, inicio, buffer, length / 8);
+            for (int k = 0; k < length; k += RandBlock)
+            {
+                Marshal.WriteInt64(buffer, k, (offset + k) ^ Magic);
+            }
+        }
+
+        private void Verify(IntPtr buffer, long offset, int length, long[] scratch, string phase)
+        {
+            int palabras = length / 8;
+            Marshal.Copy(buffer, scratch, 0, palabras);
+            if (Thread.VolatileRead(ref injectFaults) > 0 && Interlocked.Decrement(ref injectFaults) >= 0)
+            {
+                scratch[palabras / 2] ^= 0x10;
+            }
+            int inicio = (int)((offset % SeqBlock) / 8);
+            int fallos = 0;
+            long primera = -1;
+            for (int j = 0; j < palabras; j++)
+            {
+                long esperado = ((j & 511) == 0) ? ((offset + (long)j * 8) ^ Magic) : pattern[inicio + j];
+                if (scratch[j] != esperado)
+                {
+                    if (primera < 0) { primera = offset + (long)j * 8; }
+                    fallos++;
+                }
+            }
+            if (fallos > 0)
+            {
+                AddError(string.Format("{0}: datos distintos de los escritos en la posición 0x{1:X} ({2} palabras de 8 bytes en este bloque)", phase, primera, fallos));
+            }
+        }
+
+        private void Coordinate()
+        {
+            string final = "Terminada";
+            try
+            {
+                PrepareFile();
+                lock (sync) { state = "En marcha"; }
+                watch.Start();
+                for (int f = 0; f < phaseNames.Length && !cancel; f++)
+                {
+                    phaseIndex = f;
+                    DiskPhaseResult r;
+                    switch (f)
+                    {
+                        case 0: r = Sequential(true); break;
+                        case 1: r = RandomPhase(true, 1); break;
+                        case 2: r = RandomPhase(true, 8); break;
+                        case 3: r = Sequential(false); break;
+                        case 4: r = RandomPhase(false, 1); break;
+                        default: r = RandomPhase(false, 8); break;
+                    }
+                    r.Name = phaseNames[f];
+                    lock (sync) { results.Add(r); }
+                }
+                final = cancel ? "Detenida" : "Terminada";
+            }
+            catch (Exception ex)
+            {
+                cancel = true;
+                string mensaje = ex.Message;
+                if (phaseIndex >= 0 && phaseIndex < phaseNames.Length) { mensaje = phaseNames[phaseIndex] + ": " + mensaje; }
+                AddError("Fallo de entrada/salida: " + mensaje);
+                final = "Error";
+            }
+            finally
+            {
+                watch.Stop();
+                Cleanup();
+                lock (sync)
+                {
+                    state = final;
+                    running = false;
+                    finished = true;
+                }
+            }
+        }
+
+        private void PrepareFile()
+        {
+            DirectoryInfo carpeta = new DirectoryInfo(folder);
+            if (carpeta.Exists)
+            {
+                // Una carpeta que es un enlace podría llevar la prueba a otra ubicación.
+                if ((carpeta.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("La carpeta de la prueba es un enlace a otra ubicación; no se usa por seguridad: " + folder);
+                }
+            }
+            else
+            {
+                carpeta.Create();
+                createdFolder = true;
+            }
+            DriveInfo unidad = new DriveInfo(Path.GetPathRoot(carpeta.FullName));
+            long necesario = fileBytes + 1073741824L;
+            if (unidad.AvailableFreeSpace < necesario)
+            {
+                throw new IOException(string.Format("No hay espacio libre suficiente en {0}: hacen falta {1:N0} MB (archivo de prueba y 1 GB de margen) y hay {2:N0} MB.",
+                    unidad.Name, necesario / 1048576L, unidad.AvailableFreeSpace / 1048576L));
+            }
+            filePath = Path.Combine(carpeta.FullName, "prueba-" + Guid.NewGuid().ToString("N") + ".tmp");
+            mainHandle = Open(true);
+        }
+
+        private DiskPhaseResult Sequential(bool write)
+        {
+            string nombre = phaseNames[write ? 0 : 3];
+            DiskPhaseResult r = new DiskPhaseResult();
+            r.Threads = 1;
+            IntPtr buffer = Alloc(SeqBlock);
+            long[] scratch = new long[SeqBlock / 8];
+            Interlocked.Exchange(ref phaseBytes, 0);
+            Interlocked.Exchange(ref phaseTargetBytes, fileBytes);
+            phaseWatch.Reset();
+            phaseWatch.Start();
+            try
+            {
+                long offset = 0;
+                for (; offset < fileBytes && !cancel; offset += SeqBlock)
+                {
+                    NativeOverlapped o = At(offset);
+                    uint hecho;
+                    if (write)
+                    {
+                        Prepare(buffer, offset, SeqBlock);
+                        if (!WriteFile(mainHandle, buffer, SeqBlock, out hecho, ref o) || hecho != SeqBlock)
+                        {
+                            throw new IOException(string.Format("no se pudo escribir en la posición 0x{0:X} (error {1})", offset, Marshal.GetLastWin32Error()));
+                        }
+                    }
+                    else
+                    {
+                        if (!ReadFile(mainHandle, buffer, SeqBlock, out hecho, ref o) || hecho != SeqBlock)
+                        {
+                            throw new IOException(string.Format("no se pudo leer la posición 0x{0:X} (error {1})", offset, Marshal.GetLastWin32Error()));
+                        }
+                        Verify(buffer, offset, SeqBlock, scratch, nombre);
+                    }
+                    Interlocked.Add(ref phaseBytes, SeqBlock);
+                    r.Operations++;
+                }
+                r.Completed = offset >= fileBytes;
+            }
+            finally
+            {
+                phaseWatch.Stop();
+                Free(buffer);
+            }
+            r.Bytes = Interlocked.Read(ref phaseBytes);
+            r.Seconds = phaseWatch.Elapsed.TotalSeconds;
+            if (r.Seconds > 0)
+            {
+                r.MBps = r.Bytes / 1048576.0 / r.Seconds;
+                r.Iops = r.Operations / r.Seconds;
+            }
+            return r;
+        }
+
+        private DiskPhaseResult RandomPhase(bool write, int threads)
+        {
+            string nombre = phaseNames[write ? (threads == 1 ? 1 : 2) : (threads == 1 ? 4 : 5)];
+            DiskPhaseResult r = new DiskPhaseResult();
+            r.Random = true;
+            r.Threads = threads;
+            long bloques = fileBytes / RandBlock;
+            long operaciones = 0;
+            Exception fallo = null;
+            Interlocked.Exchange(ref phaseBytes, 0);
+            Interlocked.Exchange(ref phaseTargetBytes, 0);
+            phaseWatch.Reset();
+            phaseWatch.Start();
+            Thread[] hilos = new Thread[threads];
+            for (int t = 0; t < threads; t++)
+            {
+                int semilla = 7919 * (t + 1) + (write ? 1 : 2);
+                hilos[t] = new Thread(delegate()
+                {
+                    Microsoft.Win32.SafeHandles.SafeFileHandle h = null;
+                    IntPtr buffer = IntPtr.Zero;
+                    try
+                    {
+                        h = Open(false);
+                        buffer = Alloc(RandBlock);
+                        long[] scratch = new long[RandBlock / 8];
+                        ulong x = (ulong)semilla * 0x9E3779B97F4A7C15UL;
+                        while (!cancel && phaseWatch.Elapsed.TotalSeconds < randomSeconds)
+                        {
+                            unchecked
+                            {
+                                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                            }
+                            long offset = (long)(x % (ulong)bloques) * RandBlock;
+                            NativeOverlapped o = At(offset);
+                            uint hecho;
+                            if (write)
+                            {
+                                Prepare(buffer, offset, RandBlock);
+                                if (!WriteFile(h, buffer, RandBlock, out hecho, ref o) || hecho != RandBlock)
+                                {
+                                    throw new IOException(string.Format("no se pudo escribir en la posición 0x{0:X} (error {1})", offset, Marshal.GetLastWin32Error()));
+                                }
+                            }
+                            else
+                            {
+                                if (!ReadFile(h, buffer, RandBlock, out hecho, ref o) || hecho != RandBlock)
+                                {
+                                    throw new IOException(string.Format("no se pudo leer la posición 0x{0:X} (error {1})", offset, Marshal.GetLastWin32Error()));
+                                }
+                                Verify(buffer, offset, RandBlock, scratch, nombre);
+                            }
+                            Interlocked.Increment(ref operaciones);
+                            Interlocked.Add(ref phaseBytes, RandBlock);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (sync) { if (fallo == null) { fallo = ex; } }
+                        cancel = true;
+                    }
+                    finally
+                    {
+                        Free(buffer);
+                        if (h != null) { h.Dispose(); }
+                    }
+                });
+                hilos[t].IsBackground = true;
+                hilos[t].Priority = ThreadPriority.BelowNormal;
+                hilos[t].Name = "WinTaller disco " + t;
+                hilos[t].Start();
+            }
+            for (int t = 0; t < threads; t++) { hilos[t].Join(); }
+            phaseWatch.Stop();
+            if (fallo != null) { throw fallo; }
+            r.Operations = Interlocked.Read(ref operaciones);
+            r.Bytes = Interlocked.Read(ref phaseBytes);
+            r.Seconds = phaseWatch.Elapsed.TotalSeconds;
+            r.Completed = !cancel;
+            if (r.Seconds > 0)
+            {
+                r.MBps = r.Bytes / 1048576.0 / r.Seconds;
+                r.Iops = r.Operations / r.Seconds;
+            }
+            return r;
+        }
+
+        // Cierra el archivo (se borra solo al cerrarse), lo borra a mano si aún
+        // existiera y quita la carpeta si la ha creado la prueba y está vacía.
+        private void Cleanup()
+        {
+            if (mainHandle != null)
+            {
+                try { mainHandle.Dispose(); } catch (Exception) { }
+                mainHandle = null;
+            }
+            if (!string.IsNullOrEmpty(filePath))
+            {
+                try { if (File.Exists(filePath)) { File.Delete(filePath); } } catch (Exception ex) { AddError("No se pudo borrar el archivo temporal " + filePath + ": " + ex.Message); }
+                fileDeleted = !File.Exists(filePath);
+            }
+            else
+            {
+                fileDeleted = true;
+            }
+            if (createdFolder)
+            {
+                try
+                {
+                    if (Directory.Exists(folder) && Directory.GetFileSystemEntries(folder).Length == 0) { Directory.Delete(folder, false); }
+                }
+                catch (Exception) { }
+            }
+        }
+
+        public DiskSnapshot GetSnapshot()
+        {
+            DiskSnapshot s = new DiskSnapshot();
+            lock (sync)
+            {
+                s.State = state;
+                s.Finished = finished;
+                s.StopReason = stopReason;
+                s.ErrorDetails = errorDetails.ToArray();
+                s.Results = results.ToArray();
+            }
+            s.ElapsedSeconds = watch.Elapsed.TotalSeconds;
+            int f = phaseIndex;
+            s.PhaseIndex = f;
+            s.PhaseCount = phaseNames.Length;
+            s.Phase = (f >= 0 && f < phaseNames.Length) ? phaseNames[f] : "";
+            double fase = 0;
+            long objetivo = Interlocked.Read(ref phaseTargetBytes);
+            long hechos = Interlocked.Read(ref phaseBytes);
+            if (objetivo > 0) { fase = Math.Min(1.0, hechos / (double)objetivo); }
+            else if (f >= 0) { fase = Math.Min(1.0, phaseWatch.Elapsed.TotalSeconds / randomSeconds); }
+            s.PhaseProgress = fase;
+            s.Progress = f < 0 ? 0.0 : Math.Min(1.0, (f + fase) / phaseNames.Length);
+            if (s.Finished) { s.Progress = s.State == "Terminada" ? 1.0 : s.Progress; }
+            double segundos = phaseWatch.Elapsed.TotalSeconds;
+            s.CurrentMBps = segundos > 0 ? hechos / 1048576.0 / segundos : 0.0;
+            s.Errors = Interlocked.Read(ref errors);
+            s.FilePath = filePath;
+            s.FileBytes = fileBytes;
+            s.FileDeleted = fileDeleted;
+            return s;
+        }
+
+        public void Dispose()
+        {
+            Stop("cerrada");
+            WaitForExit(30000);
+        }
+    }
 }
 '@
 $script:PruebasEngine = $null
@@ -5317,7 +5834,7 @@ function Get-PruebasPowerState {
 # Temperatura y carga mínima, media y máxima de las muestras del monitor.
 # Constant = la temperatura no se ha movido con la CPU al máximo (no es real).
 function Get-PruebasTemperatureSummary {
-    param([object[]]$Samples)
+    param([object[]]$Samples, [switch]$KnownFixed)
     $resumen = [pscustomobject]@{ Available = $false; Constant = $false; Min = $null; Avg = $null; Max = $null; CpuAvg = $null; CpuMax = $null; Count = 0 }
     $temps = New-Object System.Collections.Generic.List[double]
     $cargas = New-Object System.Collections.Generic.List[double]
@@ -5338,12 +5855,11 @@ function Get-PruebasTemperatureSummary {
         $resumen.Min = [math]::Round($medida.Minimum, 1)
         $resumen.Avg = [math]::Round($medida.Average, 1)
         $resumen.Max = [math]::Round($medida.Maximum, 1)
-        # Con 30 lecturas o más y la CPU casi siempre al máximo, una temperatura
-        # que no varía ni medio grado es un valor fijo del firmware, no un sensor.
-        $cargaAlta = @($cargas | Where-Object { $_ -ge 80 }).Count
-        if ($temps.Count -ge 30 -and $cargaAlta -ge ($cargas.Count * 0.8) -and ($medida.Maximum - $medida.Minimum) -lt 0.5) {
-            $resumen.Constant = $true
-        }
+        # Con 30 lecturas o más y el procesador cargado (media de al menos el 50 %
+        # y picos del 90 %), una temperatura que no varía ni medio grado es un
+        # valor fijo del firmware, no un sensor. KnownFixed: ya se detectó antes.
+        $fija = ($temps.Count -ge 30 -and $resumen.CpuAvg -ge 50 -and $resumen.CpuMax -ge 90 -and ($medida.Maximum - $medida.Minimum) -lt 0.5)
+        if ($fija -or $KnownFixed) { $resumen.Constant = $true }
     }
     return $resumen
 }
@@ -5503,6 +6019,129 @@ function Invoke-PruebasRamSelfCheck {
     return $res
 }
 
+# Unidades donde se puede hacer la prueba de disco (fijas y extraíbles), con
+# la del sistema en primer lugar.
+function Get-PruebasDiskTarget {
+    $lista = New-Object System.Collections.ArrayList
+    $sistema = ([string]$env:SystemDrive).ToUpperInvariant()
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        $tipo = $d.DriveType
+        if ($tipo -ne [System.IO.DriveType]::Fixed -and $tipo -ne [System.IO.DriveType]::Removable) { continue }
+        try { if (-not $d.IsReady) { continue } } catch { continue }
+        $etiqueta = ''
+        try { $etiqueta = [string]$d.VolumeLabel } catch { }
+        $libre = [int64]$d.AvailableFreeSpace
+        $total = [int64]$d.TotalSize
+        $letra = $d.Name.Substring(0, 1).ToUpperInvariant()
+        $prefijo = ''
+        if ($etiqueta) { $prefijo = $etiqueta + ' · ' }
+        $texto = ('{0}:  {1}{2:N1} GB libres de {3:N1} GB' -f $letra, $prefijo, ($libre / 1GB), ($total / 1GB))
+        $extraible = ($tipo -eq [System.IO.DriveType]::Removable)
+        if ($extraible) { $texto += ' (extraíble)' }
+        [void]$lista.Add([pscustomobject]@{
+            Letter = $letra; Root = $d.Name; Label = $etiqueta; Removable = $extraible
+            FreeMB = [int64]($libre / 1MB); TotalMB = [int64]($total / 1MB)
+            IsSystem = (($letra + ':') -eq $sistema); Text = $texto
+        })
+    }
+    return @($lista | Sort-Object @{ Expression = { -not $_.IsSystem } }, Letter)
+}
+
+# Carpeta del archivo temporal: en la unidad del sistema, la carpeta TEMP del
+# usuario; en las demás, X:\WinTaller-Pruebas (se quita al terminar si queda vacía).
+function Get-PruebasDiskFolder {
+    param([string]$Root)
+    $letra = $Root.Substring(0, 2).ToUpperInvariant()
+    if ($letra -eq ([string]$env:SystemDrive).ToUpperInvariant()) {
+        return (Join-Path ([System.IO.Path]::GetTempPath()) 'WinTaller-Pruebas')
+    }
+    return (Join-Path $Root 'WinTaller-Pruebas')
+}
+
+# Comprueba que caben el archivo de prueba y 1 GB de margen.
+function Test-PruebasDiskSpace {
+    param([string]$Root, [int64]$FileMB)
+    $res = [pscustomobject]@{ Ok = $false; FreeMB = [int64]0; NeededMB = [int64]($FileMB + 1024) }
+    try {
+        $unidad = New-Object System.IO.DriveInfo($Root)
+        $res.FreeMB = [int64]($unidad.AvailableFreeSpace / 1MB)
+    } catch {
+        return $res
+    }
+    $res.Ok = ($res.FreeMB -ge $res.NeededMB)
+    return $res
+}
+
+# Disco físico de una letra de unidad y su temperatura (SMART). La temperatura
+# solo se puede leer con permisos de administrador. No toca la interfaz.
+function Get-PruebasDiskSensor {
+    param([string]$Letter)
+    $res = [pscustomobject]@{ DiskNumber = $null; Name = ''; Temperature = $null; Error = '' }
+    try {
+        $particion = Get-Partition -DriveLetter $Letter -ErrorAction Stop | Select-Object -First 1
+        $res.DiskNumber = [int]$particion.DiskNumber
+        $fisico = Get-PhysicalDisk -ErrorAction Stop | Where-Object { [string]$_.DeviceId -eq [string]$res.DiskNumber } | Select-Object -First 1
+        if ($fisico) {
+            $res.Name = [string]$fisico.FriendlyName
+            $contadores = $fisico | Get-StorageReliabilityCounter -ErrorAction Stop
+            if ($contadores -and $contadores.Temperature -gt 0) { $res.Temperature = [int]$contadores.Temperature }
+        }
+    } catch {
+        $res.Error = $_.Exception.Message
+    }
+    return $res
+}
+
+# Autocomprobación de la prueba de disco (-SelfTest): 64 MB en la carpeta TEMP,
+# sin errores, archivo borrado y un byte cambiado a propósito que debe detectarse.
+function Invoke-PruebasDiskSelfCheck {
+    $res = [pscustomobject]@{ Ok = $false; Folder = ''; Phases = @(); Errors = -1; FileDeleted = $false; FolderClean = $false; InjectedDetected = $false; Problems = @() }
+    $problemas = New-Object System.Collections.ArrayList
+    $motor = Initialize-PruebasEngine
+    if (-not $motor.Ok) {
+        $res.Problems = @('el motor no compila: ' + $motor.Error)
+        return $res
+    }
+    $carpeta = Get-PruebasDiskFolder ([string]$env:SystemDrive + '\')
+    $res.Folder = $carpeta
+    $existia = Test-Path -LiteralPath $carpeta
+    $disco = $null
+    try {
+        $disco = New-Object WinTaller.Pruebas.DiskBench -ArgumentList @($carpeta, [int64]64MB, 1.0)
+        $disco.Start()
+        if (-not $disco.WaitForExit(120000)) { [void]$problemas.Add('la prueba de disco no ha terminado a tiempo') }
+        $s = $disco.GetSnapshot()
+        $res.Errors = $s.Errors
+        $res.FileDeleted = ($s.FileDeleted -and -not ($s.FilePath -and (Test-Path -LiteralPath $s.FilePath)))
+        $res.Phases = @($s.Results | ForEach-Object { [pscustomobject]@{ Name = $_.Name; MBps = [math]::Round($_.MBps, 0); Iops = [math]::Round($_.Iops, 0); Completed = $_.Completed } })
+        if ($s.State -ne 'Terminada') { [void]$problemas.Add(('estado final inesperado: {0} {1}' -f $s.State, (@($s.ErrorDetails) -join ' | '))) }
+        if (@($s.Results).Count -ne 6 -or @($s.Results | Where-Object { -not $_.Completed }).Count -gt 0) { [void]$problemas.Add('no se han completado las 6 fases') }
+        if ($s.Errors -ne 0) { [void]$problemas.Add(('errores de disco en el equipo de prueba: {0}' -f (@($s.ErrorDetails) -join ' | '))) }
+        if (-not $res.FileDeleted) { [void]$problemas.Add('el archivo temporal no se ha borrado: ' + $s.FilePath) }
+        $disco.Dispose()
+        $disco = $null
+
+        $falso = New-Object WinTaller.Pruebas.DiskBench -ArgumentList @($carpeta, [int64]16MB, 1.0)
+        $falso.InjectFault(1)
+        $falso.Start()
+        [void]$falso.WaitForExit(120000)
+        $sf = $falso.GetSnapshot()
+        $falso.Dispose()
+        $res.InjectedDetected = ($sf.Errors -ge 1)
+        if (-not $res.InjectedDetected) { [void]$problemas.Add('el byte cambiado a propósito no se ha detectado') }
+        if (-not $sf.FileDeleted) { [void]$problemas.Add('el archivo temporal de la segunda prueba no se ha borrado') }
+    } catch {
+        [void]$problemas.Add('excepción: ' + $_.Exception.Message)
+    } finally {
+        if ($disco) { try { $disco.Dispose() } catch { } }
+    }
+    $res.FolderClean = ($existia -or -not (Test-Path -LiteralPath $carpeta))
+    if (-not $res.FolderClean) { [void]$problemas.Add('la carpeta temporal de la prueba no se ha quitado: ' + $carpeta) }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
 
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
@@ -5590,7 +6229,10 @@ if ($SelfTest) {
         [pscustomobject]@{ CpuPercent = 90.0; CpuTemp = 70.0 })
     $muestrasFijas = @(1..40 | ForEach-Object { [pscustomobject]@{ CpuPercent = 100.0; CpuTemp = 29.8 } })
     $resumenFijo = Get-PruebasTemperatureSummary $muestrasFijas
-    if (-not $resumenFijo.Constant -or $resumenPruebas.Constant) {
+    $muestrasMedias = @(1..40 | ForEach-Object { [pscustomobject]@{ CpuPercent = $(if ($_ % 2) { 95.0 } else { 40.0 }); CpuTemp = 29.8 } })
+    $resumenMedio = Get-PruebasTemperatureSummary $muestrasMedias
+    $resumenRecordado = Get-PruebasTemperatureSummary @([pscustomobject]@{ CpuPercent = 10.0; CpuTemp = 29.8 }) -KnownFixed
+    if (-not $resumenFijo.Constant -or $resumenPruebas.Constant -or -not $resumenMedio.Constant -or -not $resumenRecordado.Constant) {
         $autoPruebas.Problems = @($autoPruebas.Problems) + 'la detección de temperatura fija no funciona'
         $autoPruebas.Ok = $false
     }
@@ -5621,6 +6263,19 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Pruebas de RAM: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: disco ---'
+    $unidadesPr = @(Get-PruebasDiskTarget)
+    Write-Host ('Unidades para la prueba: {0}' -f (($unidadesPr | ForEach-Object { $_.Text }) -join ' | '))
+    $autoDisco = Invoke-PruebasDiskSelfCheck
+    Write-Host ('Disco 64 MB en {0}:' -f $autoDisco.Folder)
+    foreach ($fasePr in @($autoDisco.Phases)) { Write-Host ('  {0}: {1} MB/s · {2} IOPS' -f $fasePr.Name, $fasePr.MBps, $fasePr.Iops) }
+    Write-Host ('Errores: {0} | archivo borrado: {1} | carpeta limpia: {2} | byte cambiado a propósito detectado: {3}' -f $autoDisco.Errors, $autoDisco.FileDeleted, $autoDisco.FolderClean, $autoDisco.InjectedDetected)
+    if (-not $autoDisco.Ok) {
+        foreach ($p in @($autoDisco.Problems)) { Write-Host ('ERROR (Pruebas disco): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Pruebas de disco: autocomprobación correcta.'
     exit 0
 }
 
@@ -17844,12 +18499,45 @@ $script:lblPrRamPlan.Text = 'Calculando la memoria libre...'
 $prRamTable.Controls.Add($script:lblPrRamPlan, 0, 3)
 $prRamTable.SetColumnSpan($script:lblPrRamPlan, 2)
 
+# --- Disco ---
+$script:grpPrDisk = New-PruebasGroup 'Disco' 4 250
+$prDiskTable = $script:grpPrDisk.Tag
+$prConfig.Controls.Add($script:grpPrDisk)
+
+$script:chkPrDisk = New-Object System.Windows.Forms.CheckBox
+$script:chkPrDisk.Text = 'Incluir la prueba de disco'
+$script:chkPrDisk.Checked = $true
+$script:chkPrDisk.Dock = 'Fill'
+$prDiskTable.Controls.Add($script:chkPrDisk, 0, 0)
+$prDiskTable.SetColumnSpan($script:chkPrDisk, 2)
+
+$prDiskTable.Controls.Add((New-PruebasFieldLabel 'Unidad'), 0, 1)
+$script:cmbPrDisk = New-Object System.Windows.Forms.ComboBox
+$script:cmbPrDisk.DropDownStyle = 'DropDownList'
+$script:cmbPrDisk.Dock = 'Fill'
+$script:cmbPrDisk.DropDownWidth = 360
+$prDiskTable.Controls.Add($script:cmbPrDisk, 1, 1)
+
+$prDiskTable.Controls.Add((New-PruebasFieldLabel 'Archivo de prueba (GB)'), 0, 2)
+$script:numPrDiskGB = New-PruebasNumber 1 32 1
+$prDiskTable.Controls.Add($script:numPrDiskGB, 1, 2)
+
+$prDiskTable.Controls.Add((New-PruebasFieldLabel 'Parar si el disco llega a (°C)'), 0, 3)
+$script:numPrDiskTemp = New-PruebasNumber 50 80 70
+$prDiskTable.Controls.Add($script:numPrDiskTemp, 1, 3)
+
+$script:lblPrDiskNote = New-PruebasNote
+$script:lblPrDiskNote.Text = 'Buscando unidades...'
+$prDiskTable.Controls.Add($script:lblPrDiskNote, 0, 4)
+$prDiskTable.SetColumnSpan($script:lblPrDiskNote, 2)
+$script:prDiskTargets = @()
+
 # --- Avisos ---
 $grpPrAviso = New-Object System.Windows.Forms.GroupBox
 $grpPrAviso.Text = 'Antes de empezar'
 $grpPrAviso.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
 $grpPrAviso.Width = 380
-$grpPrAviso.Height = 250
+$grpPrAviso.Height = 300
 $prConfig.Controls.Add($grpPrAviso)
 
 $lblPrAviso = New-Object System.Windows.Forms.Label
@@ -17861,6 +18549,7 @@ $lblPrAviso.Text = ("- Las pruebas marcadas se hacen una detrás de otra.{0}" +
     "- Si es un portátil, déjalo enchufado.{0}" +
     "- Cada cálculo y cada dato escrito en memoria se comprueba: un solo error indica que el equipo no es estable.{0}" +
     "- La prueba de memoria solo puede usar la RAM que Windows deja libre: no sustituye a una prueba de memoria desde el arranque, fuera de Windows.{0}" +
+    "- La prueba de disco escribe un archivo temporal que se borra siempre al terminar. No toca los archivos que ya hay en la unidad.{0}" +
     "- La temperatura de la CPU solo se ve si el equipo la ofrece sin drivers adicionales (como administrador).") -f [Environment]::NewLine
 $grpPrAviso.Controls.Add($lblPrAviso)
 
@@ -17904,7 +18593,7 @@ $grpPrLive.Controls.Add($prLiveLayout)
 $script:lblPrEstado = New-Object System.Windows.Forms.Label
 $script:lblPrEstado.Dock = 'Fill'
 $script:lblPrEstado.TextAlign = 'MiddleLeft'
-$script:lblPrEstado.AutoEllipsis = $true
+$script:lblPrEstado.AutoEllipsis = $false
 $script:lblPrEstado.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
 $script:lblPrEstado.Text = 'Sin pruebas en curso'
 $prLiveLayout.Controls.Add($script:lblPrEstado, 0, 0)
@@ -17926,7 +18615,7 @@ for ($i = 0; $i -lt $prCampos.Count; $i++) {
     $celda = New-Object System.Windows.Forms.Label
     $celda.Dock = 'Fill'
     $celda.TextAlign = 'MiddleLeft'
-    $celda.AutoEllipsis = $true
+    $celda.AutoEllipsis = $false
     $celda.Tag = $prCampos[$i][1]
     $celda.Text = ('{0}: -' -f $prCampos[$i][1])
     $script:prValues[$prCampos[$i][0]] = $celda
@@ -18091,11 +18780,133 @@ function Complete-PruebasRamPlan {
     }
 }
 
+# Unidades para la prueba de disco (lectura rápida de Windows).
+function Update-PruebasDiskTarget {
+    $anterior = $null
+    if ($script:cmbPrDisk.SelectedIndex -ge 0 -and $script:cmbPrDisk.SelectedIndex -lt $script:prDiskTargets.Count) {
+        $anterior = $script:prDiskTargets[$script:cmbPrDisk.SelectedIndex].Letter
+    }
+    try {
+        $script:prDiskTargets = @(Get-PruebasDiskTarget)
+    } catch {
+        $script:prDiskTargets = @()
+        Write-Diag ('Pruebas: no se pudieron leer las unidades: ' + $_.Exception.Message)
+    }
+    $script:cmbPrDisk.Items.Clear()
+    $elegida = 0
+    for ($i = 0; $i -lt $script:prDiskTargets.Count; $i++) {
+        [void]$script:cmbPrDisk.Items.Add($script:prDiskTargets[$i].Text)
+        if ($anterior -and $script:prDiskTargets[$i].Letter -eq $anterior) { $elegida = $i }
+    }
+    if ($script:cmbPrDisk.Items.Count -gt 0) { $script:cmbPrDisk.SelectedIndex = $elegida }
+    Update-PruebasDiskNote
+}
+
+function Get-PruebasDiskChoice {
+    $i = $script:cmbPrDisk.SelectedIndex
+    if ($i -lt 0 -or $i -ge $script:prDiskTargets.Count) { return $null }
+    return $script:prDiskTargets[$i]
+}
+
+function Update-PruebasDiskNote {
+    $unidad = Get-PruebasDiskChoice
+    if (-not $unidad) {
+        $script:lblPrDiskNote.Text = 'No se ha encontrado ninguna unidad para la prueba.'
+        return
+    }
+    $tamanoMB = [int64]$script:numPrDiskGB.Value * 1024
+    $carpeta = Get-PruebasDiskFolder $unidad.Root
+    $espacio = Test-PruebasDiskSpace $unidad.Root $tamanoMB
+    if ($espacio.Ok) {
+        $script:lblPrDiskNote.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
+        $script:lblPrDiskNote.Text = ('Escritura y lectura secuencial y 4K aleatoria sin caché, con un archivo temporal de {0} GB en {1} que se borra siempre al terminar. Libres: {2:N1} GB.' -f [int]$script:numPrDiskGB.Value, $carpeta, ($espacio.FreeMB / 1024))
+    } else {
+        $script:lblPrDiskNote.ForeColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
+        $script:lblPrDiskNote.Text = ('No hay espacio: hacen falta {0:N1} GB (archivo y 1 GB de margen) y hay {1:N1} GB libres en {2}:.' -f ($espacio.NeededMB / 1024), ($espacio.FreeMB / 1024), $unidad.Letter)
+    }
+}
+
+# Salud SMART de los discos (en segundo plano, al empezar la prueba de disco).
+function Request-PruebasDiskSmart {
+    try {
+        Start-BackgroundCall -Name 'Salud de los discos (Pruebas)' -Functions @('Get-DiskHealthInfo') `
+            -Command '[pscustomobject]@{ Disks = @(Get-DiskHealthInfo) }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasDiskSmart $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasDiskSmart $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasDiskSmart {
+    param($Result, [string]$ErrorMessage)
+    $discos = @()
+    if ($Result) { $discos = @($Result.Disks | Where-Object { $_ }) }
+    if ($discos.Count -eq 0) {
+        Add-TabLog $script:prLog ('No se pudo leer la salud (SMART) de los discos: {0}' -f $ErrorMessage) 'WARN'
+        return
+    }
+    $script:prLastSmart = $discos
+    if ($script:prRun) { $script:prRun.Smart = $discos }
+    foreach ($d in $discos) {
+        $texto = ('Salud del disco {0} · {1} GB · {2} {3} · {4}' -f $d.Name, $d.SizeGB, $d.Media, $d.Bus, (Get-DiskHealthText $d.Health))
+        if ($d.Temperature) { $texto += (' · {0} °C' -f $d.Temperature) }
+        if ($null -ne $d.Wear) { $texto += (' · desgaste {0} %' -f $d.Wear) }
+        if ($d.Hours) { $texto += (' · {0:N0} h encendido' -f $d.Hours) }
+        if ($null -ne $d.ReadErrors) { $texto += (' · errores de lectura sin corregir: {0}' -f $d.ReadErrors) }
+        $nivel = 'OK'
+        if (@($d.Warnings).Count -gt 0) { $nivel = 'WARN'; $texto += (' · ' + (@($d.Warnings) -join ', ')) }
+        if ($d.Health -and $d.Health -ne 'Healthy') { $nivel = 'ERROR' }
+        Add-TabLog $script:prLog $texto $nivel
+    }
+    if (-not $script:IsAdmin) {
+        Add-TabLog $script:prLog 'Sin permisos de administrador Windows no da la temperatura, las horas ni el desgaste de los discos.' 'WARN'
+    }
+}
+
+# Temperatura del disco que se está probando (cada 15 s, en segundo plano).
+function Request-PruebasDiskSensor {
+    $run = $script:prRun
+    if (-not $run -or $run.DiskSensorBusy -or -not $run.CurrentStep -or $run.CurrentStep.Kind -ne 'DISK') { return }
+    $run.DiskSensorBusy = $true
+    $run.DiskSensorAt = Get-Date
+    try {
+        Start-BackgroundCall -Name 'Temperatura del disco (Pruebas)' -Functions @('Get-PruebasDiskSensor') `
+            -Command ("Get-PruebasDiskSensor -Letter '{0}'" -f $run.CurrentStep.Letter) `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasDiskSensor $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasDiskSensor $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasDiskSensor {
+    param($Result, [string]$ErrorMessage)
+    $run = $script:prRun
+    if (-not $run) { return }
+    $run.DiskSensorBusy = $false
+    if (-not $Result -or $null -eq $Result.Temperature) {
+        if (-not $run.DiskTempWarned) {
+            $run.DiskTempWarned = $true
+            if ($ErrorMessage) { Write-Diag ('Pruebas: temperatura del disco no leída: ' + $ErrorMessage) }
+            if ($Result -and $Result.Error) { Write-Diag ('Pruebas: temperatura del disco no leída: ' + $Result.Error) }
+            $motivo = 'Windows no la ofrece para este disco'
+            if (-not $script:IsAdmin) { $motivo = 'hace falta abrir WinTaller como administrador' }
+            Add-TabLog $script:prLog ('Temperatura del disco no disponible ({0}): la parada automática por temperatura del disco no puede actuar.' -f $motivo) 'WARN'
+        }
+        return
+    }
+    $temp = [int]$Result.Temperature
+    [void]$run.DiskTemps.Add($temp)
+    if ($run.Current -and $run.CurrentStep.Kind -eq 'DISK' -and $temp -ge $run.DiskLimit) {
+        $run.Current.Stop(('Parada automática: temperatura del disco de {0} °C (límite {1} °C)' -f $temp, $run.DiskLimit))
+        Add-TabLog $script:prLog ('El disco ha llegado a {0} °C: se detiene la prueba.' -f $temp) 'ERROR'
+    }
+}
+
 function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
-    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct)) {
+    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp)) {
         $c.Enabled = -not $Running
     }
 }
@@ -18150,6 +18961,15 @@ function Get-PruebasSelectedStep {
         $pct = [int]$script:numPrRamPct.Value
         [void]$pasos.Add([pscustomobject]@{ Kind = 'RAM'; Name = 'Memoria RAM'; Minutes = [int]$script:numPrRamMinutos.Value; Percent = $pct; Text = ('Memoria RAM, {0} % de la libre: {1} min' -f $pct, [int]$script:numPrRamMinutos.Value) })
     }
+    if ($script:chkPrDisk.Checked) {
+        $unidad = Get-PruebasDiskChoice
+        $gb = [int]$script:numPrDiskGB.Value
+        if ($unidad) {
+            # Minutos aproximados (para el tiempo restante): 6 fases, 4 de ellas de 10 s.
+            $estimado = [int][math]::Ceiling((40 + $gb * 16) / 60)
+            [void]$pasos.Add([pscustomobject]@{ Kind = 'DISK'; Name = 'Disco'; Minutes = $estimado; Letter = $unidad.Letter; Root = $unidad.Root; FileGB = $gb; Folder = (Get-PruebasDiskFolder $unidad.Root); Text = ('Disco {0}:, archivo de {1} GB (unos {2} min)' -f $unidad.Letter, $gb, $estimado) })
+        }
+    }
     return @($pasos)
 }
 
@@ -18173,6 +18993,18 @@ function Start-PruebasRun {
         }
         $paso | Add-Member -NotePropertyName TestMB -NotePropertyValue $plan.TestMB -Force
         $paso.Text = ('Memoria RAM, unos {0:N1} GB ({1} % de la libre): {2} min' -f ($plan.TestMB / 1024), $paso.Percent, $paso.Minutes)
+    }
+
+    foreach ($paso in @($pasos | Where-Object { $_.Kind -eq 'DISK' })) {
+        $espacio = Test-PruebasDiskSpace $paso.Root ([int64]$paso.FileGB * 1024)
+        if (-not $espacio.Ok) {
+            [void][System.Windows.Forms.MessageBox]::Show(("No hay espacio suficiente en {0}: para la prueba de disco hacen falta {1:N1} GB (archivo y 1 GB de margen) y hay {2:N1} GB libres.`n`nElige otra unidad, un archivo más pequeño o desmarca la prueba de disco." -f $paso.Root, ($espacio.NeededMB / 1024), ($espacio.FreeMB / 1024)), "$script:AppName - pruebas", 'OK', 'Warning')
+            return
+        }
+    }
+    if ($script:chkPrDisk.Checked -and -not (Get-PruebasDiskChoice)) {
+        [void][System.Windows.Forms.MessageBox]::Show('No hay ninguna unidad elegida para la prueba de disco.', "$script:AppName - pruebas", 'OK', 'Warning')
+        return
     }
 
     $energia = Get-PruebasPowerState
@@ -18227,7 +19059,8 @@ function Start-PruebasRun {
         Monitor = $monitor; Started = Get-Date; Steps = $pasos; Index = -1; Current = $null; CurrentStep = $null
         StepStarted = $null; Limit = $limite; OnBattery = $energia.OnBattery; Simd = $motor.Simd
         Results = (New-Object System.Collections.ArrayList); LoggedErrors = 0; TempChecked = $false; TempFixedWarned = $false
-        StopRequested = $false; Elapsed = 0.0
+        StopRequested = $false; Elapsed = 0.0; DiskLimit = [int]$script:numPrDiskTemp.Value; DiskTemps = (New-Object System.Collections.ArrayList)
+        DiskSensorBusy = $false; DiskSensorAt = [datetime]::MinValue; DiskTempWarned = $false; Smart = $null
     }
     if ($script:prChart) {
         foreach ($serie in $script:prChart.Series) { $serie.Points.Clear() }
@@ -18253,9 +19086,10 @@ function Start-PruebasNextStep {
         switch ($paso.Kind) {
             'CPU' { $motor = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @([int]$paso.ModeId, 0) }
             'RAM' { $motor = New-Object WinTaller.Pruebas.RamStress -ArgumentList @(([int64]$paso.TestMB * 1MB), 0) }
+            'DISK' { $motor = New-Object WinTaller.Pruebas.DiskBench -ArgumentList @($paso.Folder, ([int64]$paso.FileGB * 1GB), 10.0) }
         }
         $run.Monitor.Guard($motor)
-        $motor.Start([double]($paso.Minutes * 60))
+        if ($paso.Kind -eq 'DISK') { $motor.Start() } else { $motor.Start([double]($paso.Minutes * 60)) }
     } catch {
         if ($motor) { try { $motor.Dispose() } catch { } }
         Add-TabLog $script:prLog ('No se pudo iniciar la prueba de {0}: {1}' -f $paso.Name, $_.Exception.Message) 'ERROR'
@@ -18275,6 +19109,11 @@ function Start-PruebasNextStep {
         }
         'RAM' {
             Add-TabLog $script:prLog ('Prueba {0} de {1}: memoria RAM, {2:N1} GB, {3} min, {4} patrones de escritura y verificación.' -f ($run.Index + 1), $run.Steps.Count, ($paso.TestMB / 1024), $paso.Minutes, @([WinTaller.Pruebas.RamStress]::PatternNames).Count) 'STEP'
+        }
+        'DISK' {
+            Add-TabLog $script:prLog ('Prueba {0} de {1}: disco {2}:, archivo temporal de {3} GB en {4}, sin caché de Windows. Fases: {5}.' -f ($run.Index + 1), $run.Steps.Count, $paso.Letter, $paso.FileGB, $paso.Folder, ($motor.PhaseNames -join ', ')) 'STEP'
+            Request-PruebasDiskSmart
+            Request-PruebasDiskSensor
         }
     }
     $script:statusLabel.Text = ('Prueba de {0} en marcha...' -f $paso.Name.ToLower())
@@ -18326,11 +19165,27 @@ function Step-PruebasRun {
             if ($s.Pattern) { $patron = ('{0} ({1:P0})' -f $s.Pattern, $s.PatternProgress) }
             Set-PruebasValue 'Detalle' $patron -Caption 'Patrón'
         }
+        'DISK' {
+            if ($s.State -eq 'Preparando') {
+                $script:lblPrEstado.Text = ('{0}Disco {1}: preparando el archivo temporal...' -f $prefijo, $paso.Letter)
+            } else {
+                $script:lblPrEstado.Text = ('{0}Disco {1}: · fase {2} de {3}: {4} · {5}' -f $prefijo, $paso.Letter, ($s.PhaseIndex + 1), $s.PhaseCount, $s.Phase, (Format-PruebasTime $s.ElapsedSeconds))
+            }
+            Set-PruebasValue 'Progreso' ('{0:P0} de la fase' -f $s.PhaseProgress) -Caption 'Fase'
+            Set-PruebasValue 'Detalle' ('{0:N0} MB/s' -f $s.CurrentMBps) -Caption 'Velocidad'
+            if (((Get-Date) - $run.DiskSensorAt).TotalSeconds -ge 15) { Request-PruebasDiskSensor }
+        }
     }
-    if ($s.DurationSeconds -gt 0) {
-        $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / $s.DurationSeconds) * 1000))
+    if ($paso.Kind -eq 'DISK') {
+        $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, $s.Progress * 1000))
+        $restante = $paso.Minutes * 60 - $s.ElapsedSeconds
+        if ($s.Progress -ge 0.2) { $restante = $s.ElapsedSeconds / $s.Progress * (1 - $s.Progress) }
+    } else {
+        if ($s.DurationSeconds -gt 0) {
+            $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / $s.DurationSeconds) * 1000))
+        }
+        $restante = $s.DurationSeconds - $s.ElapsedSeconds
     }
-    $restante = $s.DurationSeconds - $s.ElapsedSeconds
     foreach ($futuro in @($run.Steps | Select-Object -Skip ($run.Index + 1))) { $restante += $futuro.Minutes * 60 }
     Set-PruebasValue 'Restante' (Format-PruebasTime $restante)
     if ($s.Errors -gt 0) {
@@ -18342,12 +19197,17 @@ function Step-PruebasRun {
     if ($m) {
         Set-PruebasValue 'Carga' ('{0:N0} %' -f $m.CpuPercent)
         if ([double]::IsNaN($m.CpuMhz)) { Set-PruebasValue 'Mhz' 'no disponible' } else { Set-PruebasValue 'Mhz' ('{0:N0} MHz' -f $m.CpuMhz) }
-        if ([double]::IsNaN($m.CpuTemp)) {
-            Set-PruebasValue 'Temp' 'no disponible'
+        $textoTempCpu = 'no disponible'
+        $colorTemp = $null
+        if (-not [double]::IsNaN($m.CpuTemp)) {
+            $textoTempCpu = ('{0:N1} °C' -f $m.CpuTemp)
+            if ($run.TempFixedWarned) { $textoTempCpu += ' (fija)' }
+            elseif ($m.CpuTemp -ge ($run.Limit - 10)) { $colorTemp = [System.Drawing.Color]::FromArgb(196, 43, 28) }
+        }
+        if ($paso.Kind -eq 'DISK' -and $run.DiskTemps.Count -gt 0) {
+            Set-PruebasValue 'Temp' ('CPU {0} · disco {1} °C' -f $textoTempCpu, $run.DiskTemps[$run.DiskTemps.Count - 1]) $colorTemp -Caption 'Temperatura'
         } else {
-            $colorTemp = $null
-            if ($m.CpuTemp -ge ($run.Limit - 10)) { $colorTemp = [System.Drawing.Color]::FromArgb(196, 43, 28) }
-            Set-PruebasValue 'Temp' ('{0:N1} °C' -f $m.CpuTemp) $colorTemp
+            Set-PruebasValue 'Temp' $textoTempCpu $colorTemp -Caption 'Temperatura CPU'
         }
         if ($m.RamTotalMB -gt 0) {
             Set-PruebasValue 'Ram' ('{0:N1} de {1:N1} GB' -f ($m.RamUsedMB / 1024), ($m.RamTotalMB / 1024))
@@ -18371,13 +19231,19 @@ function Step-PruebasRun {
         }
     }
 
-    # Una temperatura que no se mueve nada con la CPU al máximo no es real: muchas
-    # placas devuelven por ACPI un valor fijo. Se avisa una vez por serie.
-    if (-not $run.TempFixedWarned -and $paso.Kind -eq 'CPU' -and $s.ElapsedSeconds -ge 45) {
+    # Una temperatura que no se mueve nada con el procesador cargado no es real:
+    # muchas placas devuelven por ACPI un valor fijo. Se avisa una vez por serie y
+    # se recuerda mientras WinTaller siga abierto.
+    if (-not $run.TempFixedWarned -and $script:prTempFixed -and $run.Monitor.TemperatureSource -ne 'no disponible') {
+        $run.TempFixedWarned = $true
+        Add-TabLog $script:prLog 'La temperatura de la CPU de este equipo es un valor fijo por ACPI (detectado antes): no se tiene en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' 'WARN'
+    }
+    if (-not $run.TempFixedWarned -and $s.ElapsedSeconds -ge 45) {
         $resumenVivo = Get-PruebasTemperatureSummary @($run.Monitor.GetHistory() | Where-Object { $_.Time -ge $run.StepStarted })
         if ($resumenVivo.Constant) {
             $run.TempFixedWarned = $true
-            Add-TabLog $script:prLog ('La temperatura de la CPU no cambia ({0} °C) aunque el procesador está al máximo: este equipo da un valor fijo por ACPI que no es real. No se tendrá en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' -f $resumenVivo.Max) 'WARN'
+            $script:prTempFixed = $true
+            Add-TabLog $script:prLog ('La temperatura de la CPU no cambia ({0} °C) aunque el procesador está trabajando: este equipo da un valor fijo por ACPI que no es real. No se tendrá en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' -f $resumenVivo.Max) 'WARN'
         }
     }
 
@@ -18386,6 +19252,7 @@ function Step-PruebasRun {
         $detalles = @($s.ErrorDetails)
         $etiqueta = 'Error de cálculo'
         if ($paso.Kind -eq 'RAM') { $etiqueta = 'Error de memoria' }
+        if ($paso.Kind -eq 'DISK') { $etiqueta = 'Error de disco' }
         for ($i = [int][math]::Min($run.LoggedErrors, $detalles.Count); $i -lt $detalles.Count; $i++) {
             Add-TabLog $script:prLog ('{0}: {1}' -f $etiqueta, $detalles[$i]) 'ERROR'
         }
@@ -18409,7 +19276,8 @@ function Complete-PruebasStep {
     $s = $run.Current.GetSnapshot()
     $run.Elapsed += $s.ElapsedSeconds
     $muestras = @($run.Monitor.GetHistory() | Where-Object { $_.Time -ge $run.StepStarted })
-    $temps = Get-PruebasTemperatureSummary $muestras
+    $temps = Get-PruebasTemperatureSummary $muestras -KnownFixed:$script:prTempFixed
+    if ($temps.Constant) { $script:prTempFixed = $true }
 
     $resultado = 'Correcta'
     if ($s.Errors -gt 0) { $resultado = 'Con errores' }
@@ -18420,7 +19288,7 @@ function Complete-PruebasStep {
 
     $registro = [ordered]@{
         Test = $paso.Kind; Name = $paso.Name; Started = $run.StepStarted; Ended = Get-Date
-        PlannedSeconds = $s.DurationSeconds; Seconds = [math]::Round($s.ElapsedSeconds, 0)
+        PlannedSeconds = $(if ($paso.Kind -eq 'DISK') { $null } else { $s.DurationSeconds }); Seconds = [math]::Round($s.ElapsedSeconds, 0)
         Errors = $s.Errors; ErrorDetails = @($s.ErrorDetails); Result = $resultado; StopReason = $motivo
         Temperature = $temps
     }
@@ -18436,6 +19304,30 @@ function Complete-PruebasStep {
             $detalle = ('{0:N1} GB verificados · {1} ciclos completos de {2} patrones' -f $s.VerifiedGB, $s.Cycles, @($s.PatternNames).Count)
             if ($s.Note) { Add-TabLog $script:prLog $s.Note 'WARN' }
         }
+        'DISK' {
+            $fases = @($s.Results | ForEach-Object { [pscustomobject]@{ Name = $_.Name; MBps = [math]::Round($_.MBps, 1); Iops = [math]::Round($_.Iops, 0); Seconds = [math]::Round($_.Seconds, 1); Threads = $_.Threads; Random = $_.Random; Completed = $_.Completed } })
+            $registro.Drive = $paso.Letter; $registro.FileGB = $paso.FileGB; $registro.Phases = $fases
+            $registro.FileDeleted = $s.FileDeleted; $registro.Smart = $run.Smart
+            $tempDisco = $null
+            if ($run.DiskTemps.Count -gt 0) { $tempDisco = ($run.DiskTemps | Measure-Object -Maximum).Maximum }
+            $registro.DiskTempMax = $tempDisco
+            foreach ($f in $fases) {
+                $linea = ('  {0}: {1:N1} MB/s' -f $f.Name, $f.MBps)
+                if ($f.Random) { $linea += (' · {0:N0} IOPS' -f $f.Iops) }
+                if (-not $f.Completed) { $linea += ' (incompleta)' }
+                Add-TabLog $script:prLog $linea
+            }
+            $secLect = @($fases | Where-Object { $_.Name -eq 'Lectura secuencial' }) | Select-Object -First 1
+            $secEscr = @($fases | Where-Object { $_.Name -eq 'Escritura secuencial' }) | Select-Object -First 1
+            $partes = @()
+            if ($secLect) { $partes += ('lectura {0:N0} MB/s' -f $secLect.MBps) }
+            if ($secEscr) { $partes += ('escritura {0:N0} MB/s' -f $secEscr.MBps) }
+            if ($null -ne $tempDisco) { $partes += ('disco máx. {0} °C' -f $tempDisco) }
+            $detalle = ('unidad {0}: · {1}' -f $paso.Letter, ($partes -join ' · '))
+            if (-not $s.FileDeleted) {
+                Add-TabLog $script:prLog ('No se ha podido borrar el archivo temporal {0}. Bórralo a mano.' -f $s.FilePath) 'ERROR'
+            }
+        }
     }
     [void]$run.Results.Add([pscustomobject]$registro)
     try { $run.Current.Dispose() } catch { }
@@ -18444,14 +19336,18 @@ function Complete-PruebasStep {
     $textoTemp = 'temperatura de CPU no disponible'
     if ($temps.Available) { $textoTemp = ('CPU mín. {0} °C · media {1} °C · máx. {2} °C' -f $temps.Min, $temps.Avg, $temps.Max) }
     if ($temps.Constant) { $textoTemp = ('temperatura de CPU no fiable (valor fijo de {0} °C)' -f $temps.Max) }
-    $resumen = ('{0}: {1} · {2} de {3} · {4} · {5:N0} errores · carga media {6} % · {7}.' -f $paso.Name, $resultado.ToLower(), (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds), $detalle, $s.Errors, $temps.CpuAvg, $textoTemp)
+    $tiempo = Format-PruebasTime $s.ElapsedSeconds
+    if ($paso.Kind -ne 'DISK') { $tiempo = ('{0} de {1}' -f $tiempo, (Format-PruebasTime $s.DurationSeconds)) }
+    $resumen = ('{0}: {1} · {2} · {3} · {4:N0} errores · carga media {5} % · {6}.' -f $paso.Name, $resultado.ToLower(), $tiempo, $detalle, $s.Errors, $temps.CpuAvg, $textoTemp)
     $nivel = 'OK'
     if ($resultado -eq 'Con errores' -or $resultado -eq 'Fallo de la prueba') { $nivel = 'ERROR' }
     elseif ($resultado -eq 'Detenida') { $nivel = 'WARN' }
     Add-TabLog $script:prLog $resumen $nivel
     if ($motivo -and $resultado -ne 'Correcta') { Add-TabLog $script:prLog ('Motivo: {0}' -f $motivo) $nivel }
     if ($s.Errors -gt 0) {
-        if ($paso.Kind -eq 'RAM') {
+        if ($paso.Kind -eq 'DISK') {
+            Add-TabLog $script:prLog 'Un error de disco (datos leídos distintos de los escritos o fallo de lectura/escritura) indica un disco, cable o controladora con problemas. Copia los datos importantes cuanto antes.' 'ERROR'
+        } elseif ($paso.Kind -eq 'RAM') {
             Add-TabLog $script:prLog 'Un error de memoria indica un módulo de RAM defectuoso, mal asentado o con ajustes (XMP/EXPO, frecuencia, voltaje) inestables.' 'ERROR'
         } else {
             Add-TabLog $script:prLog 'Un error de cálculo indica que el procesador (o su alimentación, refrigeración o ajustes de BIOS/overclock) no es estable.' 'ERROR'
@@ -18475,7 +19371,8 @@ function Complete-PruebasRun {
     $script:prLastResult = [pscustomobject]@{
         Started = $run.Started; Ended = Get-Date; Tests = $resultados; TempLimit = $run.Limit
         TempSource = $run.Monitor.TemperatureSource; FrequencySource = $run.Monitor.FrequencySource
-        OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial)
+        OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial -KnownFixed:$script:prTempFixed)
+        Smart = $run.Smart
     }
     try { $run.Monitor.Dispose() } catch { }
     $script:prRun = $null
@@ -18512,6 +19409,8 @@ function Stop-PruebasNow {
 }
 
 $script:cmbPrModo.add_SelectedIndexChanged({ Update-PruebasModeDetail })
+$script:cmbPrDisk.add_SelectedIndexChanged({ Update-PruebasDiskNote })
+$script:numPrDiskGB.add_ValueChanged({ Update-PruebasDiskNote })
 $script:numPrRamPct.add_ValueChanged({ if ($script:prRamMem) { [void](Update-PruebasRamPlan) } })
 $script:btnPrStart.add_Click({
     try { Start-PruebasRun } catch {
@@ -18530,6 +19429,8 @@ $btnPrClear.add_Click({ $script:prLog.Clear() })
 
 $script:prRamMem = $null
 $script:prRamBusy = $false
+$script:prLastSmart = $null
+$script:prTempFixed = $false
 Update-PruebasModeDetail
 Add-TabLog $script:prLog 'Marca las pruebas, elige la duración y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
 
@@ -18874,9 +19775,10 @@ function Invoke-TabActivated {
             $script:prSplit.SplitterDistance = 400
         } catch { }
         Update-PruebasConfigWidth
-        # El procesador y la memoria libre se leen en segundo plano.
+        # El procesador y la memoria libre se leen en segundo plano; las unidades, al momento.
         Update-PruebasCpuInfo
         Request-PruebasRamPlan
+        Update-PruebasDiskTarget
         return
     }
 
@@ -19653,6 +20555,7 @@ if ($UiSmokeTest) {
         Write-Host ('Pruebas: {0}' -f $script:lblPrEquipo.Text)
         Write-Host ('Modos de CPU: {0} (elegido {1}) | gráfica: {2} | botones: iniciar {3}, detener {4}' -f $script:cmbPrModo.Items.Count, $script:cmbPrModo.Text, [bool]$script:prChart, $script:btnPrStart.Enabled, $script:btnPrStop.Enabled)
         Write-Host ('Memoria: {0}' -f $script:lblPrRamPlan.Text)
+        Write-Host ('Disco: {0} | {1}' -f $script:cmbPrDisk.Text, $script:lblPrDiskNote.Text)
         Write-Host ('Pruebas marcadas: {0}' -f ((@(Get-PruebasSelectedStep) | ForEach-Object { $_.Text }) -join ' | '))
         Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupos {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
         $bmpPr = New-Object System.Drawing.Bitmap($script:form.Width, $script:form.Height)
