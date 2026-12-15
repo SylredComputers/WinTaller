@@ -331,7 +331,17 @@ Recomendación: usa primero **Buscar en Windows Update** (es lo más seguro y no
 
 Pruebas de estrés para comprobar si un equipo es **estable** antes de entregarlo o cuando da fallos raros (bloqueos, reinicios, pantallazos azules). Están programadas desde cero para WinTaller y no cambian nada del sistema: ni planes de energía, ni BIOS, ni servicios. Solo cargan el equipo y comprueban los resultados.
 
-Ahora incluye la **prueba de procesador (CPU)**, la **prueba de memoria RAM**, la **prueba de disco** y la revisión de **estabilidad del sistema**. Marca las que quieras con su casilla **Incluir**: se hacen **una detrás de otra** y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. La prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
+Incluye la **prueba de procesador (CPU)**, la **prueba de memoria RAM**, la **prueba de disco**, la **prueba combinada** (CPU y RAM a la vez) y la revisión de **estabilidad del sistema**. Marca las que quieras con su casilla: se hacen **una detrás de otra** en ese orden y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. El informe para el cliente se añadirá en esta misma subpestaña.
+
+### Perfiles
+
+| Perfil | Pruebas | Duración |
+|---|---|---|
+| **Rápido** | CPU 3 min · RAM 3 min · disco con 1 GB · combinada 2 min · Visor de eventos de 30 días | unos 10 min |
+| **Completo** | CPU 15 min · RAM 15 min · disco con 4 GB · combinada 10 min · Visor de eventos de 90 días | unos 45 min |
+| **Personalizado** | Lo que marques a mano | según lo elegido |
+
+Al abrir la pestaña está elegido **Rápido**. Al cambiar cualquier opción, el perfil pasa solo a **Personalizado**. Debajo del perfil se ve la duración total aproximada.
 
 ### Prueba de procesador (CPU)
 
@@ -354,6 +364,10 @@ Seguridad:
 - **Detener** para la prueba en el momento. Los hilos de la prueba tienen prioridad baja, así que la ventana siempre responde.
 - **Parada automática** si la temperatura de la CPU llega al límite. El motivo queda en el registro.
 - Si cierras WinTaller con una prueba en marcha, pide confirmación y la detiene antes de cerrar.
+
+### Prueba combinada (CPU + RAM)
+
+Hace a la vez la prueba de procesador (con el modo elegido en «Procesador») y la de memoria (con el % elegido en «Memoria RAM»), durante los minutos indicados. Es la que más carga la **fuente de alimentación** y la **refrigeración**: un equipo que pasa las pruebas por separado pero falla en esta suele tener la fuente justa, poca refrigeración o ajustes de BIOS que no aguantan la carga completa. Si una de las dos partes se detiene o falla, se detiene también la otra. Los errores se anotan indicando si son de CPU o de RAM.
 
 ### Estabilidad del sistema
 
@@ -641,7 +655,7 @@ C:\ProgramData\WinTaller\   (solo SYSTEM y Administradores)
 ### Opciones internas de diagnóstico
 
 ```powershell
-# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM y disco, y el Visor de eventos)
+# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM, disco y combinada, y el Visor de eventos)
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1 -SelfTest
 
 # Abrir la interfaz, comprobar el diseño y cerrar (para pruebas)

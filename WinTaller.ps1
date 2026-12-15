@@ -4145,7 +4145,7 @@ return [pscustomobject]$res
 # El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
 # antes de -SelfTest, para que la autocomprobación pueda probarlo.
 $script:PruebasEngineSource = @'
-// Motor de pruebas de WinTaller (CPU, memoria RAM, disco y monitor del sistema con
+// Motor de pruebas de WinTaller (CPU, memoria RAM, disco, prueba combinada y monitor del sistema con
 // vigilancia de errores de hardware WHEA).
 // Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
 // Windows PowerShell 5.1). Sin código de terceros.
@@ -5819,6 +5819,146 @@ namespace WinTaller.Pruebas
             WaitForExit(30000);
         }
     }
+
+    public sealed class ComboSnapshot
+    {
+        public string State;
+        public bool Finished;
+        public double ElapsedSeconds;
+        public double DurationSeconds;
+        public long Errors;
+        public string[] ErrorDetails;
+        public string StopReason;
+        public CpuSnapshot Cpu;
+        public RamSnapshot Ram;
+    }
+
+    // Prueba combinada: procesador y memoria a la vez durante el mismo tiempo.
+    // Es la que más carga la alimentación y la refrigeración. Si una de las dos
+    // partes se detiene o falla, se detiene también la otra.
+    public sealed class ComboStress : IStressTest, IDisposable
+    {
+        private readonly CpuStress cpu;
+        private readonly RamStress ram;
+        private readonly object sync = new object();
+        private double durationSeconds;
+        private string stopReason = "";
+        private Thread watcher;
+        private volatile bool closing;
+
+        public ComboStress(int cpuMode, long ramBytes)
+        {
+            cpu = new CpuStress(cpuMode, 0);
+            ram = new RamStress(ramBytes, 0);
+        }
+
+        public CpuStress Cpu { get { return cpu; } }
+        public RamStress Ram { get { return ram; } }
+        public bool IsRunning { get { return cpu.IsRunning || ram.IsRunning; } }
+
+        public void Start(double seconds)
+        {
+            durationSeconds = seconds;
+            ram.Start(seconds);
+            try
+            {
+                cpu.Start(seconds);
+            }
+            catch (Exception)
+            {
+                ram.Stop("no se pudo iniciar la parte de procesador");
+                throw;
+            }
+            watcher = new Thread(Watch);
+            watcher.IsBackground = true;
+            watcher.Name = "WinTaller combinada";
+            watcher.Start();
+        }
+
+        // Si una parte termina antes de tiempo (detenida o con fallo), para la otra.
+        private void Watch()
+        {
+            while (!closing)
+            {
+                CpuSnapshot c = cpu.GetSnapshot();
+                RamSnapshot r = ram.GetSnapshot();
+                if (c.Finished && r.Finished) { return; }
+                if (c.Finished && c.State != "Terminada" && !r.Finished)
+                {
+                    Stop("la parte de procesador se ha detenido (" + (string.IsNullOrEmpty(c.StopReason) ? c.State : c.StopReason) + ")");
+                }
+                else if (r.Finished && r.State != "Terminada" && !c.Finished)
+                {
+                    Stop("la parte de memoria se ha detenido (" + (string.IsNullOrEmpty(r.StopReason) ? r.State : r.StopReason) + ")");
+                }
+                Thread.Sleep(200);
+            }
+        }
+
+        public void Stop(string reason)
+        {
+            lock (sync)
+            {
+                if (string.IsNullOrEmpty(stopReason)) { stopReason = reason ?? ""; }
+            }
+            cpu.Stop(reason);
+            ram.Stop(reason);
+        }
+
+        public void InjectFault(int count)
+        {
+            cpu.InjectFault(count);
+            ram.InjectFault(count);
+        }
+
+        public bool WaitForExit(int milliseconds)
+        {
+            Stopwatch reloj = Stopwatch.StartNew();
+            bool a = cpu.WaitForExit(milliseconds);
+            int resto = Math.Max(0, milliseconds - (int)reloj.ElapsedMilliseconds);
+            bool b = ram.WaitForExit(resto);
+            return a && b;
+        }
+
+        public ComboSnapshot GetSnapshot()
+        {
+            CpuSnapshot c = cpu.GetSnapshot();
+            RamSnapshot r = ram.GetSnapshot();
+            ComboSnapshot s = new ComboSnapshot();
+            s.Cpu = c;
+            s.Ram = r;
+            s.Finished = c.Finished && r.Finished;
+            if (s.Finished)
+            {
+                if (c.State == "Error" || r.State == "Error") { s.State = "Error"; }
+                else if (c.State == "Detenida" || r.State == "Detenida") { s.State = "Detenida"; }
+                else { s.State = "Terminada"; }
+            }
+            else if (r.State == "Reservando memoria") { s.State = "Reservando memoria"; }
+            else if (c.State == "Preparando") { s.State = "Preparando"; }
+            else { s.State = "En marcha"; }
+            s.ElapsedSeconds = Math.Max(c.ElapsedSeconds, r.ElapsedSeconds);
+            s.DurationSeconds = durationSeconds;
+            s.Errors = c.Errors + r.Errors;
+            List<string> detalles = new List<string>();
+            foreach (string d in c.ErrorDetails) { detalles.Add("CPU · " + d); }
+            foreach (string d in r.ErrorDetails) { detalles.Add("RAM · " + d); }
+            s.ErrorDetails = detalles.ToArray();
+            lock (sync) { s.StopReason = stopReason; }
+            if (string.IsNullOrEmpty(s.StopReason)) { s.StopReason = !string.IsNullOrEmpty(c.StopReason) ? c.StopReason : r.StopReason; }
+            return s;
+        }
+
+        public void Dispose()
+        {
+            closing = true;
+            Stop("cerrada");
+            cpu.Dispose();
+            ram.Dispose();
+            Thread w = watcher;
+            if (w != null) { w.Join(2000); }
+        }
+    }
 }
 '@
 $script:PruebasEngine = $null
@@ -6391,6 +6531,96 @@ function Invoke-PruebasStabilitySelfCheck {
     return $res
 }
 
+# Perfiles de pruebas. Minutos del disco: aproximados (4 fases de 10 s y las
+# secuenciales según el tamaño del archivo).
+function Get-PruebasProfile {
+    param([string]$Id)
+    switch ($Id) {
+        'rapido' {
+            return [pscustomobject]@{
+                Id = 'rapido'; Name = 'Rápido'
+                Cpu = $true; CpuMode = 1; CpuMinutes = 3
+                Ram = $true; RamMinutes = 3; RamPercent = 70
+                Disk = $true; DiskGB = 1
+                Combo = $true; ComboMinutes = 2
+                Events = $true; EventDays = 30
+            }
+        }
+        'completo' {
+            return [pscustomobject]@{
+                Id = 'completo'; Name = 'Completo'
+                Cpu = $true; CpuMode = 1; CpuMinutes = 15
+                Ram = $true; RamMinutes = 15; RamPercent = 70
+                Disk = $true; DiskGB = 4
+                Combo = $true; ComboMinutes = 10
+                Events = $true; EventDays = 90
+            }
+        }
+    }
+    return $null
+}
+
+function Get-PruebasDiskMinute {
+    param([int]$FileGB)
+    return [int][math]::Ceiling((40 + $FileGB * 16) / 60)
+}
+
+# Minutos aproximados de un perfil (o de una configuración con sus mismos campos).
+function Get-PruebasProfileMinute {
+    param($Config)
+    $total = 0
+    if ($Config.Cpu) { $total += $Config.CpuMinutes }
+    if ($Config.Ram) { $total += $Config.RamMinutes }
+    if ($Config.Disk) { $total += (Get-PruebasDiskMinute $Config.DiskGB) }
+    if ($Config.Combo) { $total += $Config.ComboMinutes }
+    if ($Config.Events) { $total += 1 }
+    return $total
+}
+
+# Autocomprobación de la prueba combinada (-SelfTest): 2 s de CPU y 128 MB de
+# RAM a la vez sin errores, y la otra parte se para si una se detiene.
+function Invoke-PruebasComboSelfCheck {
+    $res = [pscustomobject]@{ Ok = $false; Iterations = 0; VerifiedGB = 0.0; Errors = -1; StopsBoth = $false; Problems = @() }
+    $problemas = New-Object System.Collections.ArrayList
+    $motor = Initialize-PruebasEngine
+    if (-not $motor.Ok) {
+        $res.Problems = @('el motor no compila: ' + $motor.Error)
+        return $res
+    }
+    $combo = $null
+    try {
+        $combo = New-Object WinTaller.Pruebas.ComboStress -ArgumentList @(1, [int64]128MB)
+        $combo.Start(2)
+        if (-not $combo.WaitForExit(60000)) { [void]$problemas.Add('la prueba combinada no ha terminado a tiempo') }
+        $s = $combo.GetSnapshot()
+        $res.Iterations = $s.Cpu.Iterations
+        $res.VerifiedGB = [math]::Round($s.Ram.VerifiedGB, 2)
+        $res.Errors = $s.Errors
+        if ($s.State -ne 'Terminada') { [void]$problemas.Add('estado final inesperado: ' + $s.State) }
+        if ($s.Cpu.Iterations -le 0 -or $s.Ram.VerifiedGB -le 0) { [void]$problemas.Add('una de las dos partes no ha trabajado') }
+        if ($s.Errors -ne 0) { [void]$problemas.Add(('errores en el equipo de prueba: {0}' -f (@($s.ErrorDetails) -join ' | '))) }
+        $combo.Dispose()
+        $combo = $null
+
+        $parcial = New-Object WinTaller.Pruebas.ComboStress -ArgumentList @(0, [int64]64MB)
+        $parcial.Start(60)
+        Start-Sleep -Milliseconds 1000
+        $parcial.Cpu.Stop('prueba de la autocomprobación')
+        [void]$parcial.WaitForExit(30000)
+        $sp = $parcial.GetSnapshot()
+        $parcial.Dispose()
+        $res.StopsBoth = ($sp.Finished -and $sp.Ram.State -eq 'Detenida')
+        if (-not $res.StopsBoth) { [void]$problemas.Add('al detener la parte de procesador no se ha detenido la de memoria') }
+    } catch {
+        [void]$problemas.Add('excepción: ' + $_.Exception.Message)
+    } finally {
+        if ($combo) { try { $combo.Dispose() } catch { } }
+    }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
 
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
@@ -6535,6 +6765,22 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Pruebas de estabilidad: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: prueba combinada y perfiles ---'
+    $autoCombo = Invoke-PruebasComboSelfCheck
+    Write-Host ('Combinada 2 s (CPU + 128 MB de RAM): {0:N0} cálculos · {1} GB verificados · errores: {2} | si una parte se para, la otra también: {3}' -f $autoCombo.Iterations, $autoCombo.VerifiedGB, $autoCombo.Errors, $autoCombo.StopsBoth)
+    $minRapido = Get-PruebasProfileMinute (Get-PruebasProfile 'rapido')
+    $minCompleto = Get-PruebasProfileMinute (Get-PruebasProfile 'completo')
+    Write-Host ('Perfiles: Rápido {0} min | Completo {1} min' -f $minRapido, $minCompleto)
+    if ($minRapido -lt 8 -or $minRapido -gt 12 -or $minCompleto -lt 40 -or $minCompleto -gt 50) {
+        $autoCombo.Problems = @($autoCombo.Problems) + ('los perfiles no duran lo previsto ({0} y {1} min)' -f $minRapido, $minCompleto)
+        $autoCombo.Ok = $false
+    }
+    if (-not $autoCombo.Ok) {
+        foreach ($p in @($autoCombo.Problems)) { Write-Host ('ERROR (Pruebas combinada): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Prueba combinada y perfiles: autocomprobación correcta.'
     exit 0
 }
 
@@ -18700,6 +18946,28 @@ function New-PruebasNote {
     return $nota
 }
 
+# --- Perfil ---
+$script:grpPrProfile = New-PruebasGroup 'Perfil' 1 110
+$prProfileTable = $script:grpPrProfile.Tag
+$prConfig.Controls.Add($script:grpPrProfile)
+$prProfileTable.Controls.Add((New-PruebasFieldLabel 'Perfil de pruebas'), 0, 0)
+$script:cmbPrProfile = New-Object System.Windows.Forms.ComboBox
+$script:cmbPrProfile.DropDownStyle = 'DropDownList'
+$script:cmbPrProfile.Dock = 'Fill'
+$script:prProfiles = @('rapido', 'completo', 'personalizado')
+foreach ($idPerfil in $script:prProfiles) {
+    $perfilPr = Get-PruebasProfile $idPerfil
+    if ($perfilPr) {
+        [void]$script:cmbPrProfile.Items.Add(('{0} (unos {1} min)' -f $perfilPr.Name, (Get-PruebasProfileMinute $perfilPr)))
+    } else {
+        [void]$script:cmbPrProfile.Items.Add('Personalizado')
+    }
+}
+$prProfileTable.Controls.Add($script:cmbPrProfile, 1, 0)
+$script:lblPrTotal = New-PruebasNote
+$prProfileTable.Controls.Add($script:lblPrTotal, 0, 1)
+$prProfileTable.SetColumnSpan($script:lblPrTotal, 2)
+
 # --- Procesador (CPU) ---
 $script:grpPrCpu = New-PruebasGroup 'Procesador (CPU)' 4 220
 $prCpuTable = $script:grpPrCpu.Tag
@@ -18790,6 +19058,27 @@ $script:lblPrDiskNote.Text = 'Buscando unidades...'
 $prDiskTable.Controls.Add($script:lblPrDiskNote, 0, 4)
 $prDiskTable.SetColumnSpan($script:lblPrDiskNote, 2)
 $script:prDiskTargets = @()
+
+# --- Prueba combinada ---
+$script:grpPrCombo = New-PruebasGroup 'Prueba combinada (CPU + RAM)' 2 180
+$prComboTable = $script:grpPrCombo.Tag
+$prConfig.Controls.Add($script:grpPrCombo)
+
+$script:chkPrCombo = New-Object System.Windows.Forms.CheckBox
+$script:chkPrCombo.Text = 'Incluir la prueba combinada'
+$script:chkPrCombo.Checked = $true
+$script:chkPrCombo.Dock = 'Fill'
+$prComboTable.Controls.Add($script:chkPrCombo, 0, 0)
+$prComboTable.SetColumnSpan($script:chkPrCombo, 2)
+
+$prComboTable.Controls.Add((New-PruebasFieldLabel 'Duración (minutos)'), 0, 1)
+$script:numPrComboMinutos = New-PruebasNumber 1 240 5
+$prComboTable.Controls.Add($script:numPrComboMinutos, 1, 1)
+
+$script:lblPrComboNote = New-PruebasNote
+$script:lblPrComboNote.Text = 'Procesador (con el modo elegido arriba) y memoria (con el % elegido en «Memoria RAM») a la vez. Es la que más carga la fuente de alimentación y la refrigeración.'
+$prComboTable.Controls.Add($script:lblPrComboNote, 0, 2)
+$prComboTable.SetColumnSpan($script:lblPrComboNote, 2)
 
 # --- Estabilidad del sistema ---
 $script:grpPrEvents = New-PruebasGroup 'Estabilidad del sistema' 2 190
@@ -19182,11 +19471,68 @@ function Complete-PruebasDiskSensor {
     }
 }
 
+# Perfiles: al elegir uno se ponen sus valores; al tocar cualquier opción a
+# mano, el perfil pasa a «Personalizado».
+$script:prApplyingProfile = $false
+function Set-PruebasProfile {
+    param([string]$Id)
+    $perfil = Get-PruebasProfile $Id
+    if (-not $perfil) { Update-PruebasTotal; return }
+    $script:prApplyingProfile = $true
+    try {
+        $script:chkPrCpu.Checked = $perfil.Cpu
+        $script:cmbPrModo.SelectedIndex = [int]$perfil.CpuMode
+        $script:numPrMinutos.Value = $perfil.CpuMinutes
+        $script:chkPrRam.Checked = $perfil.Ram
+        $script:numPrRamMinutos.Value = $perfil.RamMinutes
+        $script:numPrRamPct.Value = $perfil.RamPercent
+        $script:chkPrDisk.Checked = $perfil.Disk
+        $script:numPrDiskGB.Value = $perfil.DiskGB
+        $script:chkPrCombo.Checked = $perfil.Combo
+        $script:numPrComboMinutos.Value = $perfil.ComboMinutes
+        $script:chkPrEvents.Checked = $perfil.Events
+        $script:numPrEventDays.Value = $perfil.EventDays
+        $script:cmbPrProfile.SelectedIndex = [array]::IndexOf($script:prProfiles, $Id)
+    } finally {
+        $script:prApplyingProfile = $false
+    }
+    Update-PruebasTotal
+}
+
+function Get-PruebasCurrentConfig {
+    return [pscustomobject]@{
+        Cpu = $script:chkPrCpu.Checked; CpuMinutes = [int]$script:numPrMinutos.Value
+        Ram = $script:chkPrRam.Checked; RamMinutes = [int]$script:numPrRamMinutos.Value
+        Disk = $script:chkPrDisk.Checked; DiskGB = [int]$script:numPrDiskGB.Value
+        Combo = $script:chkPrCombo.Checked; ComboMinutes = [int]$script:numPrComboMinutos.Value
+        Events = $script:chkPrEvents.Checked
+    }
+}
+
+function Update-PruebasTotal {
+    $minutos = Get-PruebasProfileMinute (Get-PruebasCurrentConfig)
+    if ($minutos -le 0) {
+        $script:lblPrTotal.Text = 'No hay ninguna prueba marcada.'
+    } else {
+        $script:lblPrTotal.Text = ('Duración total aproximada: {0} min. Cambiar cualquier opción pasa el perfil a «Personalizado».' -f $minutos)
+    }
+}
+
+function Set-PruebasCustomProfile {
+    if ($script:prApplyingProfile) { return }
+    $personalizado = [array]::IndexOf($script:prProfiles, 'personalizado')
+    if ($script:cmbPrProfile.SelectedIndex -ne $personalizado) {
+        $script:prApplyingProfile = $true
+        try { $script:cmbPrProfile.SelectedIndex = $personalizado } finally { $script:prApplyingProfile = $false }
+    }
+    Update-PruebasTotal
+}
+
 function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
-    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp, $script:chkPrEvents, $script:numPrEventDays)) {
+    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp, $script:chkPrEvents, $script:numPrEventDays, $script:chkPrCombo, $script:numPrComboMinutos, $script:cmbPrProfile)) {
         $c.Enabled = -not $Running
     }
 }
@@ -19246,9 +19592,14 @@ function Get-PruebasSelectedStep {
         $gb = [int]$script:numPrDiskGB.Value
         if ($unidad) {
             # Minutos aproximados (para el tiempo restante): 6 fases, 4 de ellas de 10 s.
-            $estimado = [int][math]::Ceiling((40 + $gb * 16) / 60)
+            $estimado = Get-PruebasDiskMinute $gb
             [void]$pasos.Add([pscustomobject]@{ Kind = 'DISK'; Name = 'Disco'; Minutes = $estimado; Letter = $unidad.Letter; Root = $unidad.Root; FileGB = $gb; Folder = (Get-PruebasDiskFolder $unidad.Root); Text = ('Disco {0}:, archivo de {1} GB (unos {2} min)' -f $unidad.Letter, $gb, $estimado) })
         }
+    }
+    if ($script:chkPrCombo.Checked) {
+        $modoCombo = $script:prModes[$script:cmbPrModo.SelectedIndex]
+        $minCombo = [int]$script:numPrComboMinutos.Value
+        [void]$pasos.Add([pscustomobject]@{ Kind = 'COMBO'; Name = 'Prueba combinada'; Minutes = $minCombo; ModeId = [int]$modoCombo.Id; ModeName = $modoCombo.Name; Percent = [int]$script:numPrRamPct.Value; Text = ('Prueba combinada (CPU {0} + RAM {1} %): {2} min' -f $modoCombo.Name, [int]$script:numPrRamPct.Value, $minCombo) })
     }
     if ($script:chkPrEvents.Checked) {
         $dias = [int]$script:numPrEventDays.Value
@@ -19267,7 +19618,7 @@ function Start-PruebasRun {
     $limite = [int]$script:numPrTempMax.Value
 
     # La memoria libre se vuelve a leer justo antes de empezar.
-    foreach ($paso in @($pasos | Where-Object { $_.Kind -eq 'RAM' })) {
+    foreach ($paso in @($pasos | Where-Object { $_.Kind -eq 'RAM' -or $_.Kind -eq 'COMBO' })) {
         $plan = Update-PruebasRamPlan -Fresh
         if (-not $plan -or $plan.TestMB -le 0) {
             $motivoRam = 'no se pudo leer la memoria libre'
@@ -19276,7 +19627,11 @@ function Start-PruebasRun {
             return
         }
         $paso | Add-Member -NotePropertyName TestMB -NotePropertyValue $plan.TestMB -Force
-        $paso.Text = ('Memoria RAM, unos {0:N1} GB ({1} % de la libre): {2} min' -f ($plan.TestMB / 1024), $paso.Percent, $paso.Minutes)
+        if ($paso.Kind -eq 'RAM') {
+            $paso.Text = ('Memoria RAM, unos {0:N1} GB ({1} % de la libre): {2} min' -f ($plan.TestMB / 1024), $paso.Percent, $paso.Minutes)
+        } else {
+            $paso.Text = ('Prueba combinada (CPU {0} + {1:N1} GB de RAM): {2} min' -f $paso.ModeName, ($plan.TestMB / 1024), $paso.Minutes)
+        }
     }
 
     foreach ($paso in @($pasos | Where-Object { $_.Kind -eq 'DISK' })) {
@@ -19381,6 +19736,7 @@ function Start-PruebasNextStep {
         switch ($paso.Kind) {
             'CPU' { $motor = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @([int]$paso.ModeId, 0) }
             'RAM' { $motor = New-Object WinTaller.Pruebas.RamStress -ArgumentList @(([int64]$paso.TestMB * 1MB), 0) }
+            'COMBO' { $motor = New-Object WinTaller.Pruebas.ComboStress -ArgumentList @([int]$paso.ModeId, ([int64]$paso.TestMB * 1MB)) }
             'DISK' { $motor = New-Object WinTaller.Pruebas.DiskBench -ArgumentList @($paso.Folder, ([int64]$paso.FileGB * 1GB), 10.0) }
         }
         $run.Monitor.Guard($motor)
@@ -19404,6 +19760,9 @@ function Start-PruebasNextStep {
         }
         'RAM' {
             Add-TabLog $script:prLog ('Prueba {0} de {1}: memoria RAM, {2:N1} GB, {3} min, {4} patrones de escritura y verificación.' -f ($run.Index + 1), $run.Steps.Count, ($paso.TestMB / 1024), $paso.Minutes, @([WinTaller.Pruebas.RamStress]::PatternNames).Count) 'STEP'
+        }
+        'COMBO' {
+            Add-TabLog $script:prLog ('Prueba {0} de {1}: combinada, procesador en modo {2} ({3} hilos) y {4:N1} GB de memoria a la vez, {5} min.' -f ($run.Index + 1), $run.Steps.Count, $paso.ModeName, $motor.Cpu.ThreadCount, ($paso.TestMB / 1024), $paso.Minutes) 'STEP'
         }
         'DISK' {
             Add-TabLog $script:prLog ('Prueba {0} de {1}: disco {2}:, archivo temporal de {3} GB en {4}, sin caché de Windows. Fases: {5}.' -f ($run.Index + 1), $run.Steps.Count, $paso.Letter, $paso.FileGB, $paso.Folder, ($motor.PhaseNames -join ', ')) 'STEP'
@@ -19559,6 +19918,19 @@ function Step-PruebasRun {
             if ($s.Pattern) { $patron = ('{0} ({1:P0})' -f $s.Pattern, $s.PatternProgress) }
             Set-PruebasValue 'Detalle' $patron -Caption 'Patrón'
         }
+        'COMBO' {
+            if ($s.State -eq 'Reservando memoria') {
+                $script:lblPrEstado.Text = ('{0}Combinada: reservando {1:N1} GB de memoria ({2:N1} GB listos)...' -f $prefijo, ($s.Ram.RequestedMB / 1024), ($s.Ram.AllocatedMB / 1024))
+            } elseif ($s.State -eq 'Preparando') {
+                $script:lblPrEstado.Text = $prefijo + 'Combinada: calculando los resultados de referencia...'
+            } else {
+                $script:lblPrEstado.Text = ('{0}Combinada · CPU {1} + {2:N1} GB de RAM · {3} · {4} de {5}' -f $prefijo, $s.Cpu.ModeName, ($s.Ram.AllocatedMB / 1024), $s.State, (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds))
+            }
+            Set-PruebasValue 'Progreso' ('{0:N0} cálculos · {1:N1} GB' -f $s.Cpu.Iterations, $s.Ram.VerifiedGB) -Caption 'Verificado'
+            $patronCombo = '-'
+            if ($s.Ram.Pattern) { $patronCombo = ('{0} ({1:P0})' -f $s.Ram.Pattern, $s.Ram.PatternProgress) }
+            Set-PruebasValue 'Detalle' $patronCombo -Caption 'Patrón RAM'
+        }
         'DISK' {
             if ($s.State -eq 'Preparando') {
                 $script:lblPrEstado.Text = ('{0}Disco {1}: preparando el archivo temporal...' -f $prefijo, $paso.Letter)
@@ -19647,6 +20019,7 @@ function Step-PruebasRun {
         $etiqueta = 'Error de cálculo'
         if ($paso.Kind -eq 'RAM') { $etiqueta = 'Error de memoria' }
         if ($paso.Kind -eq 'DISK') { $etiqueta = 'Error de disco' }
+        if ($paso.Kind -eq 'COMBO') { $etiqueta = 'Error en la prueba combinada' }
         for ($i = [int][math]::Min($run.LoggedErrors, $detalles.Count); $i -lt $detalles.Count; $i++) {
             Add-TabLog $script:prLog ('{0}: {1}' -f $etiqueta, $detalles[$i]) 'ERROR'
         }
@@ -19698,6 +20071,13 @@ function Complete-PruebasStep {
             $detalle = ('{0:N1} GB verificados · {1} ciclos completos de {2} patrones' -f $s.VerifiedGB, $s.Cycles, @($s.PatternNames).Count)
             if ($s.Note) { Add-TabLog $script:prLog $s.Note 'WARN' }
         }
+        'COMBO' {
+            $registro.Mode = $s.Cpu.ModeName; $registro.Threads = $s.Cpu.Threads; $registro.Iterations = $s.Cpu.Iterations
+            $registro.RequestedMB = $s.Ram.RequestedMB; $registro.VerifiedGB = [math]::Round($s.Ram.VerifiedGB, 1); $registro.Cycles = $s.Ram.Cycles
+            $registro.CpuErrors = $s.Cpu.Errors; $registro.RamErrors = $s.Ram.Errors; $registro.Note = $s.Ram.Note
+            $detalle = ('{0:N0} cálculos y {1:N1} GB de memoria verificados ({2} errores de CPU, {3} de RAM)' -f $s.Cpu.Iterations, $s.Ram.VerifiedGB, $s.Cpu.Errors, $s.Ram.Errors)
+            if ($s.Ram.Note) { Add-TabLog $script:prLog $s.Ram.Note 'WARN' }
+        }
         'DISK' {
             $fases = @($s.Results | ForEach-Object { [pscustomobject]@{ Name = $_.Name; MBps = [math]::Round($_.MBps, 1); Iops = [math]::Round($_.Iops, 0); Seconds = [math]::Round($_.Seconds, 1); Threads = $_.Threads; Random = $_.Random; Completed = $_.Completed } })
             $registro.Drive = $paso.Letter; $registro.FileGB = $paso.FileGB; $registro.Phases = $fases
@@ -19741,6 +20121,8 @@ function Complete-PruebasStep {
     if ($s.Errors -gt 0) {
         if ($paso.Kind -eq 'DISK') {
             Add-TabLog $script:prLog 'Un error de disco (datos leídos distintos de los escritos o fallo de lectura/escritura) indica un disco, cable o controladora con problemas. Copia los datos importantes cuanto antes.' 'ERROR'
+        } elseif ($paso.Kind -eq 'COMBO') {
+            Add-TabLog $script:prLog 'Errores solo en la prueba combinada (y no en las de CPU o RAM por separado) suelen apuntar a la fuente de alimentación, a la refrigeración o a ajustes de BIOS que no aguantan la carga completa.' 'ERROR'
         } elseif ($paso.Kind -eq 'RAM') {
             Add-TabLog $script:prLog 'Un error de memoria indica un módulo de RAM defectuoso, mal asentado o con ajustes (XMP/EXPO, frecuencia, voltaje) inestables.' 'ERROR'
         } else {
@@ -19824,12 +20206,26 @@ $script:prTimer.add_Tick({
 $btnPrSave.add_Click({ Save-LogBox $script:prLog 'registro_pruebas' })
 $btnPrClear.add_Click({ $script:prLog.Clear() })
 
+$script:cmbPrProfile.add_SelectedIndexChanged({
+    if ($script:prApplyingProfile) { return }
+    $idElegido = $script:prProfiles[$script:cmbPrProfile.SelectedIndex]
+    if ($idElegido -ne 'personalizado') { Set-PruebasProfile $idElegido } else { Update-PruebasTotal }
+})
+foreach ($casilla in @($script:chkPrCpu, $script:chkPrRam, $script:chkPrDisk, $script:chkPrCombo, $script:chkPrEvents)) {
+    $casilla.add_CheckedChanged({ Set-PruebasCustomProfile })
+}
+foreach ($numero in @($script:numPrMinutos, $script:numPrRamMinutos, $script:numPrRamPct, $script:numPrDiskGB, $script:numPrComboMinutos, $script:numPrEventDays)) {
+    $numero.add_ValueChanged({ Set-PruebasCustomProfile })
+}
+$script:cmbPrModo.add_SelectedIndexChanged({ Set-PruebasCustomProfile })
+
 $script:prRamMem = $null
 $script:prRamBusy = $false
 $script:prLastSmart = $null
 $script:prTempFixed = $false
 Update-PruebasModeDetail
-Add-TabLog $script:prLog 'Marca las pruebas, elige la duración y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
+Set-PruebasProfile 'rapido'
+Add-TabLog $script:prLog 'Elige un perfil (o marca las pruebas a mano) y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
 
 
 # TabPages.Insert no funciona antes de que el control exista en pantalla, así
@@ -20954,6 +21350,12 @@ if ($UiSmokeTest) {
         Write-Host ('Memoria: {0}' -f $script:lblPrRamPlan.Text)
         Write-Host ('Disco: {0} | {1}' -f $script:cmbPrDisk.Text, $script:lblPrDiskNote.Text)
         Write-Host ('Estabilidad: {0} · {1} días' -f $script:chkPrEvents.Checked, $script:numPrEventDays.Value)
+        Write-Host ('Perfil: {0} | {1}' -f $script:cmbPrProfile.Text, $script:lblPrTotal.Text)
+        $script:cmbPrProfile.SelectedIndex = 1
+        Write-Host ('Perfil Completo: {0}' -f $script:lblPrTotal.Text)
+        $script:numPrMinutos.Value = 7
+        Write-Host ('Tras cambiar la CPU a mano: {0} | {1}' -f $script:cmbPrProfile.Text, $script:lblPrTotal.Text)
+        $script:cmbPrProfile.SelectedIndex = 0
         Write-Host ('Pruebas marcadas: {0}' -f ((@(Get-PruebasSelectedStep) | ForEach-Object { $_.Text }) -join ' | '))
         Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupos {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
         $bmpPr = New-Object System.Drawing.Bitmap($script:form.Width, $script:form.Height)
