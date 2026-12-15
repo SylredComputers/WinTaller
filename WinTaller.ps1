@@ -4145,7 +4145,7 @@ return [pscustomobject]$res
 # El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
 # antes de -SelfTest, para que la autocomprobación pueda probarlo.
 $script:PruebasEngineSource = @'
-// Motor de pruebas de WinTaller (CPU y monitor del sistema).
+// Motor de pruebas de WinTaller (CPU, memoria RAM y monitor del sistema).
 // Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
 // Windows PowerShell 5.1). Sin código de terceros.
 using System;
@@ -4857,6 +4857,365 @@ namespace WinTaller.Pruebas
 
         public void Dispose() { Stop(); }
     }
+
+    public sealed class RamSnapshot
+    {
+        public string State;          // Preparada, Reservando memoria, En marcha, Terminada, Detenida, Error
+        public bool Finished;
+        public double ElapsedSeconds;
+        public double DurationSeconds;
+        public long RequestedMB;
+        public long AllocatedMB;
+        public int Cycles;
+        public string Pattern;
+        public double PatternProgress;
+        public double VerifiedGB;
+        public long Errors;
+        public string[] ErrorDetails;
+        public string StopReason;
+        public string Note;
+        public int Threads;
+        public string[] PatternNames;
+    }
+
+    // Prueba de memoria RAM: reserva una parte de la memoria libre y la recorre
+    // con patrones de escritura y verificación. Cada palabra leída que no
+    // coincide con lo escrito es un error y se anota con su patrón y posición.
+    // Desde Windows solo se prueba la memoria que el sistema deja reservar: no
+    // sustituye a una prueba de memoria desde el arranque.
+    public sealed class RamStress : IStressTest, IDisposable
+    {
+        public const int ChunkMB = 64;
+        private const int ChunkWords = ChunkMB * 1024 * 1024 / 8;
+        private const int MaxErrorDetails = 25;
+        private static readonly string[] Names = new string[] {
+            "0x00 (ceros)", "0xFF (unos)", "0xAA/0x55 alterno", "0x55/0xAA alterno",
+            "bit 1 desplazado", "bit 0 desplazado", "aleatorio con semilla", "dirección propia" };
+
+        private readonly long requestedBytes;
+        private readonly int threadCount;
+        private readonly object sync = new object();
+        private readonly List<string> errorDetails = new List<string>();
+        private readonly Stopwatch watch = new Stopwatch();
+        private List<ulong[]> chunks;
+        private Thread coordinator;
+        private volatile bool cancel;
+        private volatile bool running;
+        private volatile bool finished;
+        private int injectFaults;
+        private long errors;
+        private long verifiedWords;
+        private long allocatedBytes;
+        private int cycles;
+        private int currentPattern = -1;
+        private int chunksDone;
+        private int chunkCount;
+        private double durationSeconds;
+        private string state = "Preparada";
+        private string stopReason = "";
+        private string note = "";
+
+        public RamStress(long bytes, int threads)
+        {
+            if (bytes < ChunkMB * 1048576L) { throw new ArgumentOutOfRangeException("bytes"); }
+            requestedBytes = bytes;
+            if (threads <= 0) { threads = Environment.ProcessorCount; }
+            threadCount = Math.Max(1, Math.Min(threads, 64));
+        }
+
+        public static string[] PatternNames { get { return (string[])Names.Clone(); } }
+        public bool IsRunning { get { return running; } }
+        public int ThreadCount { get { return threadCount; } }
+
+        public void Start(double seconds)
+        {
+            lock (sync)
+            {
+                if (running || coordinator != null) { throw new InvalidOperationException("La prueba ya se ha iniciado."); }
+                if (seconds <= 0) { throw new ArgumentOutOfRangeException("seconds"); }
+                durationSeconds = seconds;
+                running = true;
+                state = "Reservando memoria";
+            }
+            coordinator = new Thread(Coordinate);
+            coordinator.IsBackground = true;
+            coordinator.Name = "WinTaller RAM";
+            coordinator.Priority = ThreadPriority.BelowNormal;
+            coordinator.Start();
+        }
+
+        public void Stop(string reason)
+        {
+            lock (sync)
+            {
+                if (!running) { return; }
+                if (string.IsNullOrEmpty(stopReason)) { stopReason = reason ?? ""; }
+            }
+            cancel = true;
+        }
+
+        // Solo para la autocomprobación: cambia un bit después de escribir para
+        // comprobar que la verificación lo detecta.
+        public void InjectFault(int count)
+        {
+            Interlocked.Exchange(ref injectFaults, Math.Max(0, count));
+        }
+
+        public bool WaitForExit(int milliseconds)
+        {
+            Thread t = coordinator;
+            if (t == null) { return true; }
+            return t.Join(milliseconds);
+        }
+
+        private bool TimeUp { get { return cancel || (watch.IsRunning && watch.Elapsed.TotalSeconds >= durationSeconds); } }
+
+        private void SetState(string s) { lock (sync) { state = s; } }
+
+        private void Coordinate()
+        {
+            string final = "Terminada";
+            try
+            {
+                Allocate();
+                if (cancel) { final = "Detenida"; return; }
+                if (chunks.Count == 0)
+                {
+                    AddDetail("No se ha podido reservar memoria para la prueba.");
+                    final = "Error";
+                    return;
+                }
+                chunkCount = chunks.Count;
+                SetState("En marcha");
+                watch.Start();
+                while (!TimeUp)
+                {
+                    ulong semilla = 0x5DEECE66DUL + (ulong)cycles * 0x9E3779B97F4A7C15UL;
+                    bool completo = true;
+                    for (int p = 0; p < Names.Length; p++)
+                    {
+                        if (TimeUp) { completo = false; break; }
+                        currentPattern = p;
+                        if (!RunPhase(p, semilla, true) || !RunPhase(p, semilla, false)) { completo = false; break; }
+                    }
+                    if (!completo) { break; }
+                    Interlocked.Increment(ref cycles);
+                }
+                final = cancel ? "Detenida" : "Terminada";
+            }
+            catch (Exception ex)
+            {
+                cancel = true;
+                AddDetail("Fallo del motor: " + ex.Message);
+                final = "Error";
+            }
+            finally
+            {
+                watch.Stop();
+                Release();
+                lock (sync)
+                {
+                    state = final;
+                    running = false;
+                    finished = true;
+                }
+            }
+        }
+
+        private void Allocate()
+        {
+            chunks = new List<ulong[]>();
+            long objetivo = requestedBytes / (ChunkMB * 1048576L);
+            for (long i = 0; i < objetivo && !cancel; i++)
+            {
+                try
+                {
+                    chunks.Add(new ulong[ChunkWords]);   // .NET la entrega ya escrita a cero (páginas reales)
+                    Interlocked.Add(ref allocatedBytes, ChunkMB * 1048576L);
+                }
+                catch (OutOfMemoryException)
+                {
+                    lock (sync)
+                    {
+                        note = string.Format("Windows solo ha permitido reservar {0:N0} MB de los {1:N0} MB previstos.",
+                            Interlocked.Read(ref allocatedBytes) / 1048576L, requestedBytes / 1048576L);
+                    }
+                    break;
+                }
+            }
+        }
+
+        private void Release()
+        {
+            chunks = null;
+            Interlocked.Exchange(ref allocatedBytes, 0);
+            try
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            }
+            catch (Exception) { }
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+
+        // Escribe (write = true) o verifica un patrón en todos los bloques, con
+        // varios hilos. Devuelve false si se ha cancelado o se ha acabado el tiempo.
+        private bool RunPhase(int pattern, ulong seed, bool write)
+        {
+            int siguiente = -1;
+            Interlocked.Exchange(ref chunksDone, 0);
+            bool interrumpido = false;
+            List<ulong[]> lista = chunks;
+            int hilos = Math.Min(threadCount, lista.Count);
+            Thread[] trabajadores = new Thread[hilos];
+            for (int t = 0; t < hilos; t++)
+            {
+                trabajadores[t] = new Thread(delegate()
+                {
+                    while (true)
+                    {
+                        if (TimeUp) { interrumpido = true; return; }
+                        int b = Interlocked.Increment(ref siguiente);
+                        if (b >= lista.Count) { return; }
+                        ulong[] a = lista[b];
+                        long baseIndex = (long)b * ChunkWords;
+                        if (write)
+                        {
+                            Fill(a, baseIndex, pattern, seed);
+                        }
+                        else
+                        {
+                            if (b == 0 && Thread.VolatileRead(ref injectFaults) > 0 && Interlocked.Decrement(ref injectFaults) >= 0)
+                            {
+                                a[12345 % a.Length] ^= 1UL << 5;
+                            }
+                            Check(a, b, baseIndex, pattern, seed);
+                            Interlocked.Add(ref verifiedWords, a.Length);
+                        }
+                        Interlocked.Increment(ref chunksDone);
+                    }
+                });
+                trabajadores[t].IsBackground = true;
+                trabajadores[t].Priority = ThreadPriority.BelowNormal;
+                trabajadores[t].Name = "WinTaller RAM " + t;
+                trabajadores[t].Start();
+            }
+            for (int t = 0; t < hilos; t++) { trabajadores[t].Join(); }
+            return !interrumpido;
+        }
+
+        private static ulong Random(ulong seed, long index)
+        {
+            unchecked
+            {
+                ulong z = seed + (ulong)index * 0x9E3779B97F4A7C15UL;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+                return z ^ (z >> 31);
+            }
+        }
+
+        private static ulong Expected(int pattern, long index, ulong seed)
+        {
+            unchecked
+            {
+                switch (pattern)
+                {
+                    case 0: return 0UL;
+                    case 1: return ulong.MaxValue;
+                    case 2: return (index & 1) == 0 ? 0xAAAAAAAAAAAAAAAAUL : 0x5555555555555555UL;
+                    case 3: return (index & 1) == 0 ? 0x5555555555555555UL : 0xAAAAAAAAAAAAAAAAUL;
+                    case 4: return 1UL << (int)(index & 63);
+                    case 5: return ~(1UL << (int)(index & 63));
+                    case 6: return Random(seed, index);
+                    default: return (ulong)index << 3;
+                }
+            }
+        }
+
+        private static void Fill(ulong[] a, long baseIndex, int pattern, ulong seed)
+        {
+            unchecked
+            {
+                int n = a.Length;
+                switch (pattern)
+                {
+                    case 0: for (int i = 0; i < n; i++) { a[i] = 0UL; } break;
+                    case 1: for (int i = 0; i < n; i++) { a[i] = ulong.MaxValue; } break;
+                    case 2: for (int i = 0; i < n; i += 2) { a[i] = 0xAAAAAAAAAAAAAAAAUL; a[i + 1] = 0x5555555555555555UL; } break;
+                    case 3: for (int i = 0; i < n; i += 2) { a[i] = 0x5555555555555555UL; a[i + 1] = 0xAAAAAAAAAAAAAAAAUL; } break;
+                    case 4: for (int i = 0; i < n; i++) { a[i] = 1UL << (int)((baseIndex + i) & 63); } break;
+                    case 5: for (int i = 0; i < n; i++) { a[i] = ~(1UL << (int)((baseIndex + i) & 63)); } break;
+                    case 6: for (int i = 0; i < n; i++) { a[i] = Random(seed, baseIndex + i); } break;
+                    default: for (int i = 0; i < n; i++) { a[i] = (ulong)(baseIndex + i) << 3; } break;
+                }
+            }
+        }
+
+        private void Check(ulong[] a, int block, long baseIndex, int pattern, ulong seed)
+        {
+            int n = a.Length;
+            for (int i = 0; i < n; i++)
+            {
+                ulong esperado = Expected(pattern, baseIndex + i, seed);
+                ulong leido = a[i];
+                if (leido != esperado)
+                {
+                    Interlocked.Increment(ref errors);
+                    ulong x = leido ^ esperado;
+                    int bits = 0;
+                    while (x != 0) { x &= x - 1; bits++; }
+                    lock (sync)
+                    {
+                        if (errorDetails.Count < MaxErrorDetails)
+                        {
+                            errorDetails.Add(string.Format("{0:hh\\:mm\\:ss} · patrón {1} · bloque {2} · posición 0x{3:X} · esperado 0x{4:X16} · leído 0x{5:X16} · {6} bit(s) distinto(s)",
+                                watch.Elapsed, Names[pattern], block, (long)i * 8, esperado, leido, bits));
+                        }
+                    }
+                }
+            }
+        }
+
+        private void AddDetail(string text)
+        {
+            lock (sync) { if (errorDetails.Count < MaxErrorDetails) { errorDetails.Add(text); } }
+        }
+
+        public RamSnapshot GetSnapshot()
+        {
+            RamSnapshot s = new RamSnapshot();
+            lock (sync)
+            {
+                s.State = state;
+                s.Finished = finished;
+                s.StopReason = stopReason;
+                s.Note = note;
+                s.ErrorDetails = errorDetails.ToArray();
+            }
+            s.ElapsedSeconds = watch.Elapsed.TotalSeconds;
+            s.DurationSeconds = durationSeconds;
+            s.RequestedMB = requestedBytes / 1048576L;
+            s.AllocatedMB = Interlocked.Read(ref allocatedBytes) / 1048576L;
+            s.Cycles = Thread.VolatileRead(ref cycles);
+            int p = currentPattern;
+            s.Pattern = (p >= 0 && p < Names.Length) ? Names[p] : "";
+            int total = chunkCount;
+            s.PatternProgress = total > 0 ? Math.Min(1.0, Thread.VolatileRead(ref chunksDone) / (double)total) : 0.0;
+            s.VerifiedGB = Interlocked.Read(ref verifiedWords) * 8.0 / 1073741824.0;
+            s.Errors = Interlocked.Read(ref errors);
+            s.Threads = threadCount;
+            s.PatternNames = PatternNames;
+            return s;
+        }
+
+        public void Dispose()
+        {
+            Stop("cerrada");
+            WaitForExit(15000);
+        }
+    }
 }
 '@
 $script:PruebasEngine = $null
@@ -4956,9 +5315,10 @@ function Get-PruebasPowerState {
 }
 
 # Temperatura y carga mínima, media y máxima de las muestras del monitor.
+# Constant = la temperatura no se ha movido con la CPU al máximo (no es real).
 function Get-PruebasTemperatureSummary {
     param([object[]]$Samples)
-    $resumen = [pscustomobject]@{ Available = $false; Min = $null; Avg = $null; Max = $null; CpuAvg = $null; CpuMax = $null; Count = 0 }
+    $resumen = [pscustomobject]@{ Available = $false; Constant = $false; Min = $null; Avg = $null; Max = $null; CpuAvg = $null; CpuMax = $null; Count = 0 }
     $temps = New-Object System.Collections.Generic.List[double]
     $cargas = New-Object System.Collections.Generic.List[double]
     foreach ($m in @($Samples)) {
@@ -4978,6 +5338,12 @@ function Get-PruebasTemperatureSummary {
         $resumen.Min = [math]::Round($medida.Minimum, 1)
         $resumen.Avg = [math]::Round($medida.Average, 1)
         $resumen.Max = [math]::Round($medida.Maximum, 1)
+        # Con 30 lecturas o más y la CPU casi siempre al máximo, una temperatura
+        # que no varía ni medio grado es un valor fijo del firmware, no un sensor.
+        $cargaAlta = @($cargas | Where-Object { $_ -ge 80 }).Count
+        if ($temps.Count -ge 30 -and $cargaAlta -ge ($cargas.Count * 0.8) -and ($medida.Maximum - $medida.Minimum) -lt 0.5) {
+            $resumen.Constant = $true
+        }
     }
     return $resumen
 }
@@ -5044,6 +5410,93 @@ function Invoke-PruebasCpuSelfCheck {
     } finally {
         if ($cpu) { try { $cpu.Dispose() } catch { } }
         if ($monitor) { try { $monitor.Dispose() } catch { } }
+    }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
+# Cuánta memoria probar: el porcentaje indicado de la memoria libre, dejando
+# siempre al menos 1 GB libre para Windows y en bloques de 64 MB.
+function Get-PruebasRamPlan {
+    param([int]$Percent = 70, [int64]$AvailableMB = -1, [int64]$TotalMB = -1)
+    $plan = [pscustomobject]@{ TotalMB = [int64]0; AvailableMB = [int64]0; TestMB = [int64]0; LeaveMB = [int64]0; Percent = $Percent; Is64 = [Environment]::Is64BitProcess; Note = '' }
+    if ($Percent -lt 10) { $Percent = 10 }
+    if ($Percent -gt 90) { $Percent = 90 }
+    $plan.Percent = $Percent
+    if ($AvailableMB -ge 0 -and $TotalMB -gt 0) {
+        # Valores ya leídos (al cambiar el porcentaje no se vuelve a consultar Windows).
+        $plan.TotalMB = $TotalMB
+        $plan.AvailableMB = $AvailableMB
+    } else {
+        try {
+            $so = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $plan.TotalMB = [int64]([int64]$so.TotalVisibleMemorySize / 1024)
+            $plan.AvailableMB = [int64]([int64]$so.FreePhysicalMemory / 1024)
+        } catch {
+            $plan.Note = 'no se pudo leer la memoria libre'
+            return $plan
+        }
+    }
+    $prueba = [int64][math]::Floor($plan.AvailableMB * $Percent / 100)
+    $maximo = $plan.AvailableMB - 1024
+    if ($prueba -gt $maximo) { $prueba = $maximo }
+    if (-not $plan.Is64 -and $prueba -gt 1024) {
+        $prueba = 1024
+        $plan.Note = 'WinTaller funciona en 32 bits: como mucho se prueba 1 GB'
+    }
+    $prueba = [int64]([math]::Floor($prueba / 64) * 64)
+    if ($prueba -lt 256) {
+        $prueba = 0
+        if (-not $plan.Note) { $plan.Note = 'no hay memoria libre suficiente (hay que dejar al menos 1 GB libre para Windows)' }
+    }
+    $plan.TestMB = $prueba
+    $plan.LeaveMB = $plan.AvailableMB - $prueba
+    return $plan
+}
+
+# Autocomprobación de la prueba de RAM (-SelfTest): 128 MB sin errores, memoria
+# liberada al terminar y un bit cambiado a propósito que debe detectarse.
+function Invoke-PruebasRamSelfCheck {
+    param([double]$Seconds = 1.5)
+    $res = [pscustomobject]@{ Ok = $false; VerifiedGB = 0.0; Cycles = 0; Errors = -1; Threads = 0; Patterns = 0; Released = $false; InjectedDetected = $false; Problems = @() }
+    $problemas = New-Object System.Collections.ArrayList
+    $motor = Initialize-PruebasEngine
+    if (-not $motor.Ok) {
+        $res.Problems = @('el motor no compila: ' + $motor.Error)
+        return $res
+    }
+    $ram = $null
+    try {
+        $ram = New-Object WinTaller.Pruebas.RamStress -ArgumentList @([int64]128MB, 0)
+        $ram.Start($Seconds)
+        if (-not $ram.WaitForExit(60000)) { [void]$problemas.Add('la prueba de RAM no ha terminado a tiempo') }
+        $s = $ram.GetSnapshot()
+        $res.VerifiedGB = [math]::Round($s.VerifiedGB, 2)
+        $res.Cycles = $s.Cycles
+        $res.Errors = $s.Errors
+        $res.Threads = $s.Threads
+        $res.Patterns = @($s.PatternNames).Count
+        $res.Released = ($s.AllocatedMB -eq 0)
+        if ($s.State -ne 'Terminada') { [void]$problemas.Add('estado final inesperado: ' + $s.State) }
+        if ($s.VerifiedGB -le 0) { [void]$problemas.Add('no se ha verificado memoria') }
+        if ($s.Errors -ne 0) { [void]$problemas.Add(('errores de memoria en el equipo de prueba: {0}' -f (@($s.ErrorDetails) -join ' | '))) }
+        if (-not $res.Released) { [void]$problemas.Add('la memoria no se ha liberado al terminar') }
+        $ram.Dispose()
+        $ram = $null
+
+        $falso = New-Object WinTaller.Pruebas.RamStress -ArgumentList @([int64]64MB, 1)
+        $falso.InjectFault(1)
+        $falso.Start(1)
+        [void]$falso.WaitForExit(60000)
+        $sf = $falso.GetSnapshot()
+        $falso.Dispose()
+        $res.InjectedDetected = ($sf.Errors -ge 1)
+        if (-not $res.InjectedDetected) { [void]$problemas.Add('el bit cambiado a propósito no se ha detectado') }
+    } catch {
+        [void]$problemas.Add('excepción: ' + $_.Exception.Message)
+    } finally {
+        if ($ram) { try { $ram.Dispose() } catch { } }
     }
     $res.Problems = @($problemas)
     $res.Ok = ($problemas.Count -eq 0)
@@ -5135,6 +5588,12 @@ if ($SelfTest) {
         [pscustomobject]@{ CpuPercent = 50.0; CpuTemp = [double]::NaN },
         [pscustomobject]@{ CpuPercent = 100.0; CpuTemp = 60.0 },
         [pscustomobject]@{ CpuPercent = 90.0; CpuTemp = 70.0 })
+    $muestrasFijas = @(1..40 | ForEach-Object { [pscustomobject]@{ CpuPercent = 100.0; CpuTemp = 29.8 } })
+    $resumenFijo = Get-PruebasTemperatureSummary $muestrasFijas
+    if (-not $resumenFijo.Constant -or $resumenPruebas.Constant) {
+        $autoPruebas.Problems = @($autoPruebas.Problems) + 'la detección de temperatura fija no funciona'
+        $autoPruebas.Ok = $false
+    }
     if (-not ($resumenPruebas.Available -and $resumenPruebas.Min -eq 60 -and $resumenPruebas.Max -eq 70 -and $resumenPruebas.Avg -eq 65 -and $resumenPruebas.CpuMax -eq 100)) {
         $autoPruebas.Problems = @($autoPruebas.Problems) + 'el resumen de temperaturas no da los valores esperados'
         $autoPruebas.Ok = $false
@@ -5144,6 +5603,24 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Pruebas: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: memoria RAM ---'
+    $planRam = Get-PruebasRamPlan -Percent 70
+    Write-Host ('Memoria: {0} MB en total, {1} MB libres | con el 70 % se probarían {2} MB y quedarían {3} MB libres {4}' -f $planRam.TotalMB, $planRam.AvailableMB, $planRam.TestMB, $planRam.LeaveMB, $planRam.Note)
+    $calculoA = Get-PruebasRamPlan -Percent 70 -AvailableMB 8192 -TotalMB 16384
+    $calculoB = Get-PruebasRamPlan -Percent 70 -AvailableMB 1200 -TotalMB 4096
+    if ($calculoA.TestMB -ne 5696 -or $calculoA.LeaveMB -ne 2496 -or $calculoB.TestMB -ne 0) {
+        Write-Host ('ERROR (Pruebas RAM): el cálculo de memoria a probar no es el esperado ({0} MB y {1} MB)' -f $calculoA.TestMB, $calculoB.TestMB)
+        exit 1
+    }
+    $autoRam = Invoke-PruebasRamSelfCheck -Seconds 1.5
+    Write-Host ('RAM 128 MB: {0} patrones | {1} ciclos completos | {2} GB verificados | errores: {3} | {4} hilos | memoria liberada: {5}' -f $autoRam.Patterns, $autoRam.Cycles, $autoRam.VerifiedGB, $autoRam.Errors, $autoRam.Threads, $autoRam.Released)
+    Write-Host ('Bit cambiado a propósito detectado: {0}' -f $autoRam.InjectedDetected)
+    if (-not $autoRam.Ok) {
+        foreach ($p in @($autoRam.Problems)) { Write-Host ('ERROR (Pruebas RAM): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Pruebas de RAM: autocomprobación correcta.'
     exit 0
 }
 
@@ -17258,25 +17735,6 @@ $prConfig.BackColor = [System.Drawing.SystemColors]::Control
 $prConfig.Padding = New-Object System.Windows.Forms.Padding(4)
 $script:prSplit.Panel1.Controls.Add($prConfig)
 
-$script:grpPrCpu = New-Object System.Windows.Forms.GroupBox
-$script:grpPrCpu.Text = 'Procesador (CPU)'
-$script:grpPrCpu.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
-$script:grpPrCpu.Width = 380
-$script:grpPrCpu.Height = 250
-$prConfig.Controls.Add($script:grpPrCpu)
-
-$prCpuTable = New-Object System.Windows.Forms.TableLayoutPanel
-$prCpuTable.Dock = 'Fill'
-$prCpuTable.ColumnCount = 2
-$prCpuTable.RowCount = 4
-[void]$prCpuTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 58)))
-[void]$prCpuTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 42)))
-for ($i = 0; $i -lt 3; $i++) {
-    [void]$prCpuTable.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 32)))
-}
-[void]$prCpuTable.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-$script:grpPrCpu.Controls.Add($prCpuTable)
-
 function New-PruebasFieldLabel {
     param([string]$Text)
     $etiqueta = New-Object System.Windows.Forms.Label
@@ -17287,52 +17745,122 @@ function New-PruebasFieldLabel {
     return $etiqueta
 }
 
-$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Modo'), 0, 0)
+# Grupo de una prueba: casilla «Incluir» arriba y una tabla de dos columnas.
+function New-PruebasGroup {
+    param([string]$Title, [int]$Rows, [int]$Height)
+    $grupo = New-Object System.Windows.Forms.GroupBox
+    $grupo.Text = $Title
+    $grupo.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 6)
+    $grupo.Width = 380
+    $grupo.Height = $Height
+    $tabla = New-Object System.Windows.Forms.TableLayoutPanel
+    $tabla.Dock = 'Fill'
+    $tabla.ColumnCount = 2
+    $tabla.RowCount = $Rows + 1
+    [void]$tabla.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 58)))
+    [void]$tabla.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 42)))
+    for ($i = 0; $i -lt $Rows; $i++) {
+        [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+    }
+    [void]$tabla.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $grupo.Controls.Add($tabla)
+    $grupo.Tag = $tabla
+    return $grupo
+}
+
+function New-PruebasNumber {
+    param([int]$Minimum, [int]$Maximum, [int]$Value)
+    $numero = New-Object System.Windows.Forms.NumericUpDown
+    $numero.Minimum = $Minimum
+    $numero.Maximum = $Maximum
+    $numero.Value = $Value
+    $numero.Dock = 'Fill'
+    return $numero
+}
+
+function New-PruebasNote {
+    $nota = New-Object System.Windows.Forms.Label
+    $nota.Dock = 'Fill'
+    $nota.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
+    $nota.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+    return $nota
+}
+
+# --- Procesador (CPU) ---
+$script:grpPrCpu = New-PruebasGroup 'Procesador (CPU)' 4 220
+$prCpuTable = $script:grpPrCpu.Tag
+$prConfig.Controls.Add($script:grpPrCpu)
+
+$script:chkPrCpu = New-Object System.Windows.Forms.CheckBox
+$script:chkPrCpu.Text = 'Incluir la prueba de procesador'
+$script:chkPrCpu.Checked = $true
+$script:chkPrCpu.Dock = 'Fill'
+$prCpuTable.Controls.Add($script:chkPrCpu, 0, 0)
+$prCpuTable.SetColumnSpan($script:chkPrCpu, 2)
+
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Modo'), 0, 1)
 $script:cmbPrModo = New-Object System.Windows.Forms.ComboBox
 $script:cmbPrModo.DropDownStyle = 'DropDownList'
 $script:cmbPrModo.Dock = 'Fill'
 $script:prModes = @(Get-PruebasCpuMode)
 foreach ($modoPr in $script:prModes) { [void]$script:cmbPrModo.Items.Add($modoPr.Name) }
 $script:cmbPrModo.SelectedIndex = 1
-$prCpuTable.Controls.Add($script:cmbPrModo, 1, 0)
+$prCpuTable.Controls.Add($script:cmbPrModo, 1, 1)
 
-$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Duración (minutos)'), 0, 1)
-$script:numPrMinutos = New-Object System.Windows.Forms.NumericUpDown
-$script:numPrMinutos.Minimum = 1
-$script:numPrMinutos.Maximum = 240
-$script:numPrMinutos.Value = 10
-$script:numPrMinutos.Dock = 'Fill'
-$prCpuTable.Controls.Add($script:numPrMinutos, 1, 1)
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Duración (minutos)'), 0, 2)
+$script:numPrMinutos = New-PruebasNumber 1 240 10
+$prCpuTable.Controls.Add($script:numPrMinutos, 1, 2)
 
-$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Parar si la CPU llega a (°C)'), 0, 2)
-$script:numPrTempMax = New-Object System.Windows.Forms.NumericUpDown
-$script:numPrTempMax.Minimum = 60
-$script:numPrTempMax.Maximum = 105
-$script:numPrTempMax.Value = 95
-$script:numPrTempMax.Dock = 'Fill'
-$prCpuTable.Controls.Add($script:numPrTempMax, 1, 2)
+$prCpuTable.Controls.Add((New-PruebasFieldLabel 'Parar si la CPU llega a (°C)'), 0, 3)
+$script:numPrTempMax = New-PruebasNumber 60 105 95
+$prCpuTable.Controls.Add($script:numPrTempMax, 1, 3)
 
-$script:lblPrModoDetalle = New-Object System.Windows.Forms.Label
-$script:lblPrModoDetalle.Dock = 'Fill'
-$script:lblPrModoDetalle.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
-$script:lblPrModoDetalle.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
-$prCpuTable.Controls.Add($script:lblPrModoDetalle, 0, 3)
+$script:lblPrModoDetalle = New-PruebasNote
+$prCpuTable.Controls.Add($script:lblPrModoDetalle, 0, 4)
 $prCpuTable.SetColumnSpan($script:lblPrModoDetalle, 2)
 
+# --- Memoria RAM ---
+$script:grpPrRam = New-PruebasGroup 'Memoria RAM' 3 230
+$prRamTable = $script:grpPrRam.Tag
+$prConfig.Controls.Add($script:grpPrRam)
+
+$script:chkPrRam = New-Object System.Windows.Forms.CheckBox
+$script:chkPrRam.Text = 'Incluir la prueba de memoria'
+$script:chkPrRam.Checked = $true
+$script:chkPrRam.Dock = 'Fill'
+$prRamTable.Controls.Add($script:chkPrRam, 0, 0)
+$prRamTable.SetColumnSpan($script:chkPrRam, 2)
+
+$prRamTable.Controls.Add((New-PruebasFieldLabel 'Duración (minutos)'), 0, 1)
+$script:numPrRamMinutos = New-PruebasNumber 1 240 10
+$prRamTable.Controls.Add($script:numPrRamMinutos, 1, 1)
+
+$prRamTable.Controls.Add((New-PruebasFieldLabel 'Memoria libre a probar (%)'), 0, 2)
+$script:numPrRamPct = New-PruebasNumber 10 90 70
+$prRamTable.Controls.Add($script:numPrRamPct, 1, 2)
+
+$script:lblPrRamPlan = New-PruebasNote
+$script:lblPrRamPlan.Text = 'Calculando la memoria libre...'
+$prRamTable.Controls.Add($script:lblPrRamPlan, 0, 3)
+$prRamTable.SetColumnSpan($script:lblPrRamPlan, 2)
+
+# --- Avisos ---
 $grpPrAviso = New-Object System.Windows.Forms.GroupBox
 $grpPrAviso.Text = 'Antes de empezar'
 $grpPrAviso.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
 $grpPrAviso.Width = 380
-$grpPrAviso.Height = 220
+$grpPrAviso.Height = 250
 $prConfig.Controls.Add($grpPrAviso)
 
 $lblPrAviso = New-Object System.Windows.Forms.Label
 $lblPrAviso.Dock = 'Fill'
 $lblPrAviso.ForeColor = [System.Drawing.Color]::FromArgb(70, 70, 70)
-$lblPrAviso.Text = ("- El procesador trabajará al máximo: el equipo se calentará y los ventiladores sonarán más.{0}" +
+$lblPrAviso.Text = ("- Las pruebas marcadas se hacen una detrás de otra.{0}" +
+    "- El equipo trabajará al máximo: se calentará y los ventiladores sonarán más.{0}" +
     "- Cierra los programas abiertos y guarda el trabajo.{0}" +
     "- Si es un portátil, déjalo enchufado.{0}" +
-    "- Cada cálculo se comprueba: un solo error indica que el equipo no es estable.{0}" +
+    "- Cada cálculo y cada dato escrito en memoria se comprueba: un solo error indica que el equipo no es estable.{0}" +
+    "- La prueba de memoria solo puede usar la RAM que Windows deja libre: no sustituye a una prueba de memoria desde el arranque, fuera de Windows.{0}" +
     "- La temperatura de la CPU solo se ve si el equipo la ofrece sin drivers adicionales (como administrador).") -f [Environment]::NewLine
 $grpPrAviso.Controls.Add($lblPrAviso)
 
@@ -17392,7 +17920,7 @@ $prLiveLayout.SetColumnSpan($script:prProgress, 4)
 $script:prValues = @{}
 $prCampos = @(
     @('Carga', 'Uso de CPU'), @('Mhz', 'Frecuencia'), @('Temp', 'Temperatura CPU'), @('Ram', 'RAM en uso'),
-    @('Unidades', 'Cálculos verificados'), @('Errores', 'Errores de cálculo'), @('Hilos', 'Hilos'), @('Restante', 'Tiempo restante')
+    @('Progreso', 'Verificado'), @('Errores', 'Errores'), @('Detalle', 'Detalle'), @('Restante', 'Tiempo restante')
 )
 for ($i = 0; $i -lt $prCampos.Count; $i++) {
     $celda = New-Object System.Windows.Forms.Label
@@ -17406,9 +17934,10 @@ for ($i = 0; $i -lt $prCampos.Count; $i++) {
 }
 
 function Set-PruebasValue {
-    param([string]$Key, [string]$Value, $Color = $null)
+    param([string]$Key, [string]$Value, $Color = $null, [string]$Caption = '')
     $celda = $script:prValues[$Key]
     if (-not $celda) { return }
+    if ($Caption) { $celda.Tag = $Caption }
     $celda.Text = ('{0}: {1}' -f $celda.Tag, $Value)
     if ($Color) { $celda.ForeColor = $Color } else { $celda.ForeColor = [System.Drawing.SystemColors]::ControlText }
 }
@@ -17501,13 +18030,74 @@ function Update-PruebasModeDetail {
     }
 }
 
+# Cuánta RAM se probará con el porcentaje elegido. La memoria libre se lee en
+# segundo plano al abrir la pestaña y de nuevo (en el momento) al empezar.
+function Show-PruebasRamPlan {
+    param($Plan)
+    if (-not $Plan) {
+        $script:lblPrRamPlan.Text = 'No se pudo leer la memoria libre.'
+        return
+    }
+    if ($Plan.TestMB -gt 0) {
+        $texto = ('Se probarán unos {0:N1} GB de {1:N1} GB libres; quedarán {2:N1} GB para Windows (de {3:N1} GB en total).' -f ($Plan.TestMB / 1024), ($Plan.AvailableMB / 1024), ($Plan.LeaveMB / 1024), ($Plan.TotalMB / 1024))
+        if ($Plan.Note) { $texto += (' Nota: {0}.' -f $Plan.Note) }
+        $script:lblPrRamPlan.ForeColor = [System.Drawing.Color]::FromArgb(80, 80, 80)
+    } else {
+        $texto = ('No se puede probar la memoria: {0}.' -f $Plan.Note)
+        $script:lblPrRamPlan.ForeColor = [System.Drawing.Color]::FromArgb(196, 43, 28)
+    }
+    $script:lblPrRamPlan.Text = $texto
+}
+
+function Update-PruebasRamPlan {
+    param([switch]$Fresh)
+    $pct = [int]$script:numPrRamPct.Value
+    $plan = $null
+    try {
+        if ($Fresh -or -not $script:prRamMem) {
+            $plan = Get-PruebasRamPlan -Percent $pct
+            if ($plan.TotalMB -gt 0) { $script:prRamMem = @{ Available = $plan.AvailableMB; Total = $plan.TotalMB } }
+        } else {
+            $plan = Get-PruebasRamPlan -Percent $pct -AvailableMB $script:prRamMem.Available -TotalMB $script:prRamMem.Total
+        }
+    } catch {
+        $plan = $null
+    }
+    Show-PruebasRamPlan $plan
+    return $plan
+}
+
+function Request-PruebasRamPlan {
+    if ($script:prRamBusy -or $script:prRun) { return }
+    $script:prRamBusy = $true
+    try {
+        Start-BackgroundCall -Name 'Memoria libre (Pruebas)' -Functions @('Get-PruebasRamPlan') `
+            -Command ('Get-PruebasRamPlan -Percent {0}' -f [int]$script:numPrRamPct.Value) `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasRamPlan $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasRamPlan $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasRamPlan {
+    param($Result, [string]$ErrorMessage)
+    $script:prRamBusy = $false
+    if ($Result -and $Result.TotalMB -gt 0) {
+        $script:prRamMem = @{ Available = $Result.AvailableMB; Total = $Result.TotalMB }
+        [void](Update-PruebasRamPlan)
+    } else {
+        Write-Diag ('Pruebas: memoria libre no leída: ' + $ErrorMessage)
+        Show-PruebasRamPlan $null
+    }
+}
+
 function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
-    $script:cmbPrModo.Enabled = -not $Running
-    $script:numPrMinutos.Enabled = -not $Running
-    $script:numPrTempMax.Enabled = -not $Running
+    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct)) {
+        $c.Enabled = -not $Running
+    }
 }
 
 function Format-PruebasTime {
@@ -17549,11 +18139,41 @@ function Complete-PruebasCpuInfo {
     $script:lblPrEquipo.Text = $texto
 }
 
+# Pruebas marcadas, en el orden en que se hacen.
+function Get-PruebasSelectedStep {
+    $pasos = New-Object System.Collections.ArrayList
+    if ($script:chkPrCpu.Checked) {
+        $modo = $script:prModes[$script:cmbPrModo.SelectedIndex]
+        [void]$pasos.Add([pscustomobject]@{ Kind = 'CPU'; Name = 'Procesador'; Minutes = [int]$script:numPrMinutos.Value; ModeId = [int]$modo.Id; ModeName = $modo.Name; Text = ('Procesador (CPU), modo {0}: {1} min' -f $modo.Name, [int]$script:numPrMinutos.Value) })
+    }
+    if ($script:chkPrRam.Checked) {
+        $pct = [int]$script:numPrRamPct.Value
+        [void]$pasos.Add([pscustomobject]@{ Kind = 'RAM'; Name = 'Memoria RAM'; Minutes = [int]$script:numPrRamMinutos.Value; Percent = $pct; Text = ('Memoria RAM, {0} % de la libre: {1} min' -f $pct, [int]$script:numPrRamMinutos.Value) })
+    }
+    return @($pasos)
+}
+
 function Start-PruebasRun {
     if ($script:prRun) { return }
-    $modo = $script:prModes[$script:cmbPrModo.SelectedIndex]
-    $minutos = [int]$script:numPrMinutos.Value
+    $pasos = @(Get-PruebasSelectedStep)
+    if ($pasos.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('Marca al menos una prueba en el panel de la izquierda.', "$script:AppName - pruebas", 'OK', 'Information')
+        return
+    }
     $limite = [int]$script:numPrTempMax.Value
+
+    # La memoria libre se vuelve a leer justo antes de empezar.
+    foreach ($paso in @($pasos | Where-Object { $_.Kind -eq 'RAM' })) {
+        $plan = Update-PruebasRamPlan -Fresh
+        if (-not $plan -or $plan.TestMB -le 0) {
+            $motivoRam = 'no se pudo leer la memoria libre'
+            if ($plan -and $plan.Note) { $motivoRam = $plan.Note }
+            [void][System.Windows.Forms.MessageBox]::Show(("No se puede hacer la prueba de memoria: {0}.`n`nCierra programas o desmarca la prueba de memoria." -f $motivoRam), "$script:AppName - pruebas", 'OK', 'Warning')
+            return
+        }
+        $paso | Add-Member -NotePropertyName TestMB -NotePropertyValue $plan.TestMB -Force
+        $paso.Text = ('Memoria RAM, unos {0:N1} GB ({1} % de la libre): {2} min' -f ($plan.TestMB / 1024), $paso.Percent, $paso.Minutes)
+    }
 
     $energia = Get-PruebasPowerState
     if ($energia.OnBattery) {
@@ -17569,9 +18189,11 @@ function Start-PruebasRun {
         Add-TabLog $script:prLog 'Se inicia la prueba con batería por decisión del técnico.' 'WARN'
     }
 
+    $total = ($pasos | Measure-Object -Property Minutes -Sum).Sum
+    $lista = ($pasos | ForEach-Object { '   · ' + $_.Text }) -join "`n"
     $confirmacion = [System.Windows.Forms.MessageBox]::Show(
-        ("Vas a iniciar la prueba de procesador en modo {0} durante {1} minutos.`n`n- El procesador trabajará al máximo: el equipo se calentará y hará más ruido.`n- Cierra los programas abiertos y guarda el trabajo.`n- Si es un portátil, déjalo enchufado.`n- Se detendrá sola si la CPU llega a {2} °C (si el equipo ofrece la temperatura).`n- Puedes pararla en cualquier momento con «Detener».`n`n¿Empezar la prueba?" -f $modo.Name, $minutos, $limite),
-        "$script:AppName - prueba de estrés", 'YesNo', 'Warning', 'Button2')
+        ("Vas a iniciar estas pruebas, una detrás de otra (unos {0} minutos en total):`n`n{1}`n`n- El equipo trabajará al máximo: se calentará y hará más ruido.`n- Cierra los programas abiertos y guarda el trabajo.`n- Si es un portátil, déjalo enchufado.`n- Se detendrán solas si la CPU llega a {2} °C (si el equipo ofrece la temperatura).`n- Puedes pararlas en cualquier momento con «Detener».`n`n¿Empezar?" -f $total, $lista, $limite),
+        "$script:AppName - pruebas de estrés", 'YesNo', 'Warning', 'Button2')
     if ($confirmacion -ne 'Yes') { return }
 
     Show-BusyBanner 'Preparando el motor de pruebas...'
@@ -17591,40 +18213,72 @@ function Start-PruebasRun {
 
     $mhz = 0
     if ($script:prCpuInfo) { $mhz = [double]$script:prCpuInfo.MaxMhz }
-    $cpu = $null
-    $monitor = $null
     try {
-        $cpu = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @([int]$modo.Id, 0)
         $monitor = New-Object WinTaller.Pruebas.SystemMonitor -ArgumentList @(1000, [double]$mhz)
         $monitor.CpuTempLimit = [double]$limite
-        $monitor.Guard($cpu)
         $monitor.Start()
-        $cpu.Start([double]($minutos * 60))
     } catch {
-        if ($cpu) { try { $cpu.Dispose() } catch { } }
-        if ($monitor) { try { $monitor.Dispose() } catch { } }
-        Add-TabLog $script:prLog ('No se pudo iniciar la prueba: {0}' -f $_.Exception.Message) 'ERROR'
-        Write-Diag ('ERROR al iniciar la prueba de CPU: ' + $_.Exception.ToString())
+        Add-TabLog $script:prLog ('No se pudo iniciar el monitor del sistema: {0}' -f $_.Exception.Message) 'ERROR'
+        Write-Diag ('ERROR al iniciar el monitor de pruebas: ' + $_.Exception.ToString())
         return
     }
 
     $script:prRun = [pscustomobject]@{
-        Cpu = $cpu; Monitor = $monitor; Started = Get-Date; Mode = $modo.Name; Minutes = $minutos
-        Limit = $limite; OnBattery = $energia.OnBattery; LoggedErrors = 0; TempChecked = $false
-        StopRequested = $false
+        Monitor = $monitor; Started = Get-Date; Steps = $pasos; Index = -1; Current = $null; CurrentStep = $null
+        StepStarted = $null; Limit = $limite; OnBattery = $energia.OnBattery; Simd = $motor.Simd
+        Results = (New-Object System.Collections.ArrayList); LoggedErrors = 0; TempChecked = $false; TempFixedWarned = $false
+        StopRequested = $false; Elapsed = 0.0
     }
     if ($script:prChart) {
         foreach ($serie in $script:prChart.Series) { $serie.Points.Clear() }
         $script:prChart.ChartAreas[0].AxisX.Maximum = [double]::NaN
     }
     $script:prProgress.Value = 0
-    Set-PruebasValue 'Errores' '0'
     Set-PruebasControlState -Running $true
-    Add-TabLog $script:prLog ('Prueba de CPU iniciada: modo {0}, {1} min, {2} hilos ({3}). Parada automática a {4} °C.' -f $modo.Name, $minutos, $cpu.ThreadCount, $cpu.KernelNames, $limite) 'STEP'
-    if (-not $motor.Simd) { Add-TabLog $script:prLog 'La prueba vectorial (SIMD) no está disponible en este equipo: se usan coma flotante y enteros.' }
-    $script:statusLabel.Text = 'Prueba de CPU en marcha...'
+    Add-TabLog $script:prLog ('Pruebas iniciadas ({0}): {1}. Parada automática a {2} °C.' -f $pasos.Count, (($pasos | ForEach-Object { $_.Text }) -join ' | '), $limite) 'STEP'
+    if (-not (Start-PruebasNextStep)) { Complete-PruebasRun; return }
     Step-PruebasRun
     $script:prTimer.Start()
+}
+
+# Arranca la siguiente prueba de la lista. Devuelve $false si no quedan.
+function Start-PruebasNextStep {
+    $run = $script:prRun
+    if (-not $run -or $run.StopRequested) { return $false }
+    $run.Index++
+    if ($run.Index -ge $run.Steps.Count) { return $false }
+    $paso = $run.Steps[$run.Index]
+    $motor = $null
+    try {
+        switch ($paso.Kind) {
+            'CPU' { $motor = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @([int]$paso.ModeId, 0) }
+            'RAM' { $motor = New-Object WinTaller.Pruebas.RamStress -ArgumentList @(([int64]$paso.TestMB * 1MB), 0) }
+        }
+        $run.Monitor.Guard($motor)
+        $motor.Start([double]($paso.Minutes * 60))
+    } catch {
+        if ($motor) { try { $motor.Dispose() } catch { } }
+        Add-TabLog $script:prLog ('No se pudo iniciar la prueba de {0}: {1}' -f $paso.Name, $_.Exception.Message) 'ERROR'
+        Write-Diag ('ERROR al iniciar la prueba ' + $paso.Kind + ': ' + $_.Exception.ToString())
+        [void]$run.Results.Add([pscustomobject]@{ Test = $paso.Kind; Name = $paso.Name; Result = 'Fallo de la prueba'; StopReason = $_.Exception.Message; Errors = 0; Seconds = 0 })
+        return (Start-PruebasNextStep)
+    }
+    $run.Current = $motor
+    $run.CurrentStep = $paso
+    $run.StepStarted = Get-Date
+    $run.LoggedErrors = 0
+    Set-PruebasValue 'Errores' '0' ([System.Drawing.Color]::FromArgb(0, 120, 0))
+    switch ($paso.Kind) {
+        'CPU' {
+            Add-TabLog $script:prLog ('Prueba {0} de {1}: procesador, modo {2}, {3} min, {4} hilos ({5}).' -f ($run.Index + 1), $run.Steps.Count, $paso.ModeName, $paso.Minutes, $motor.ThreadCount, $motor.KernelNames) 'STEP'
+            if (-not $run.Simd) { Add-TabLog $script:prLog 'La prueba vectorial (SIMD) no está disponible en este equipo: se usan coma flotante y enteros.' }
+        }
+        'RAM' {
+            Add-TabLog $script:prLog ('Prueba {0} de {1}: memoria RAM, {2:N1} GB, {3} min, {4} patrones de escritura y verificación.' -f ($run.Index + 1), $run.Steps.Count, ($paso.TestMB / 1024), $paso.Minutes, @([WinTaller.Pruebas.RamStress]::PatternNames).Count) 'STEP'
+        }
+    }
+    $script:statusLabel.Text = ('Prueba de {0} en marcha...' -f $paso.Name.ToLower())
+    return $true
 }
 
 function Stop-PruebasRun {
@@ -17633,7 +18287,7 @@ function Stop-PruebasRun {
     if (-not $run -or $run.StopRequested) { return }
     $run.StopRequested = $true
     $script:btnPrStop.Enabled = $false
-    $run.Cpu.Stop($Reason)
+    if ($run.Current) { $run.Current.Stop($Reason) }
     Add-TabLog $script:prLog 'Deteniendo la prueba...' 'WARN'
 }
 
@@ -17644,21 +18298,41 @@ function Step-PruebasRun {
         $script:prTimer.Stop()
         return
     }
-    $s = $run.Cpu.GetSnapshot()
+    if (-not $run.Current) { Complete-PruebasRun; return }
+    $paso = $run.CurrentStep
+    $s = $run.Current.GetSnapshot()
     $m = $run.Monitor.Current
+    $x = $run.Elapsed + $s.ElapsedSeconds
+    $prefijo = ('{0}/{1} · ' -f ($run.Index + 1), $run.Steps.Count)
 
-    $restante = $s.DurationSeconds - $s.ElapsedSeconds
-    if ($s.State -eq 'Preparando') {
-        $script:lblPrEstado.Text = 'Preparando: calculando los resultados de referencia...'
-    } else {
-        $script:lblPrEstado.Text = ('CPU · modo {0} · {1} · {2} de {3}' -f $s.ModeName, $s.State, (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds))
+    switch ($paso.Kind) {
+        'CPU' {
+            if ($s.State -eq 'Preparando') {
+                $script:lblPrEstado.Text = $prefijo + 'Procesador: calculando los resultados de referencia...'
+            } else {
+                $script:lblPrEstado.Text = ('{0}Procesador · modo {1} · {2} · {3} de {4}' -f $prefijo, $s.ModeName, $s.State, (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds))
+            }
+            Set-PruebasValue 'Progreso' ('{0:N0}' -f $s.Iterations) -Caption 'Cálculos verificados'
+            Set-PruebasValue 'Detalle' ([string]$s.Threads) -Caption 'Hilos'
+        }
+        'RAM' {
+            if ($s.State -eq 'Reservando memoria') {
+                $script:lblPrEstado.Text = ('{0}Memoria: reservando {1:N1} GB ({2:N1} GB listos)...' -f $prefijo, ($s.RequestedMB / 1024), ($s.AllocatedMB / 1024))
+            } else {
+                $script:lblPrEstado.Text = ('{0}Memoria · {1:N1} GB · ciclo {2} · {3} · {4} de {5}' -f $prefijo, ($s.AllocatedMB / 1024), ($s.Cycles + 1), $s.State, (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds))
+            }
+            Set-PruebasValue 'Progreso' ('{0:N1} GB' -f $s.VerifiedGB) -Caption 'Memoria verificada'
+            $patron = '-'
+            if ($s.Pattern) { $patron = ('{0} ({1:P0})' -f $s.Pattern, $s.PatternProgress) }
+            Set-PruebasValue 'Detalle' $patron -Caption 'Patrón'
+        }
     }
     if ($s.DurationSeconds -gt 0) {
         $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / $s.DurationSeconds) * 1000))
     }
+    $restante = $s.DurationSeconds - $s.ElapsedSeconds
+    foreach ($futuro in @($run.Steps | Select-Object -Skip ($run.Index + 1))) { $restante += $futuro.Minutes * 60 }
     Set-PruebasValue 'Restante' (Format-PruebasTime $restante)
-    Set-PruebasValue 'Hilos' ([string]$s.Threads)
-    Set-PruebasValue 'Unidades' ('{0:N0}' -f $s.Iterations)
     if ($s.Errors -gt 0) {
         Set-PruebasValue 'Errores' ('{0:N0}' -f $s.Errors) ([System.Drawing.Color]::FromArgb(196, 43, 28))
     } else {
@@ -17678,10 +18352,10 @@ function Step-PruebasRun {
         if ($m.RamTotalMB -gt 0) {
             Set-PruebasValue 'Ram' ('{0:N1} de {1:N1} GB' -f ($m.RamUsedMB / 1024), ($m.RamTotalMB / 1024))
         }
-        if ($script:prChart -and $s.State -ne 'Preparando') {
-            $x = [math]::Round($s.ElapsedSeconds)
-            [void]$script:prChart.Series['carga'].Points.AddXY($x, [math]::Round($m.CpuPercent, 1))
-            if (-not [double]::IsNaN($m.CpuTemp)) { [void]$script:prChart.Series['temp'].Points.AddXY($x, $m.CpuTemp) }
+        if ($script:prChart -and $s.State -eq 'En marcha') {
+            $xr = [math]::Round($x)
+            [void]$script:prChart.Series['carga'].Points.AddXY($xr, [math]::Round($m.CpuPercent, 1))
+            if (-not [double]::IsNaN($m.CpuTemp)) { [void]$script:prChart.Series['temp'].Points.AddXY($xr, $m.CpuTemp) }
         }
     }
 
@@ -17697,11 +18371,23 @@ function Step-PruebasRun {
         }
     }
 
+    # Una temperatura que no se mueve nada con la CPU al máximo no es real: muchas
+    # placas devuelven por ACPI un valor fijo. Se avisa una vez por serie.
+    if (-not $run.TempFixedWarned -and $paso.Kind -eq 'CPU' -and $s.ElapsedSeconds -ge 45) {
+        $resumenVivo = Get-PruebasTemperatureSummary @($run.Monitor.GetHistory() | Where-Object { $_.Time -ge $run.StepStarted })
+        if ($resumenVivo.Constant) {
+            $run.TempFixedWarned = $true
+            Add-TabLog $script:prLog ('La temperatura de la CPU no cambia ({0} °C) aunque el procesador está al máximo: este equipo da un valor fijo por ACPI que no es real. No se tendrá en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' -f $resumenVivo.Max) 'WARN'
+        }
+    }
+
     # Errores nuevos al registro (con su detalle, hasta los primeros 25).
     if ($s.Errors -gt $run.LoggedErrors) {
         $detalles = @($s.ErrorDetails)
+        $etiqueta = 'Error de cálculo'
+        if ($paso.Kind -eq 'RAM') { $etiqueta = 'Error de memoria' }
         for ($i = [int][math]::Min($run.LoggedErrors, $detalles.Count); $i -lt $detalles.Count; $i++) {
-            Add-TabLog $script:prLog ('Error de cálculo: {0}' -f $detalles[$i]) 'ERROR'
+            Add-TabLog $script:prLog ('{0}: {1}' -f $etiqueta, $detalles[$i]) 'ERROR'
         }
         if ($s.Errors -gt $detalles.Count -and $run.LoggedErrors -lt $detalles.Count) {
             Add-TabLog $script:prLog 'Hay más errores; solo se detallan los primeros.' 'ERROR'
@@ -17709,54 +18395,103 @@ function Step-PruebasRun {
         $run.LoggedErrors = $s.Errors
     }
 
-    if ($s.Finished) { Complete-PruebasRun }
+    if ($s.Finished) {
+        Complete-PruebasStep
+        if ($script:prRun -and -not (Start-PruebasNextStep)) { Complete-PruebasRun }
+    }
 }
 
-function Complete-PruebasRun {
+# Cierra la prueba en curso: guarda su resultado y libera el motor.
+function Complete-PruebasStep {
     $run = $script:prRun
-    if (-not $run) { return }
-    $script:prTimer.Stop()
-    $s = $run.Cpu.GetSnapshot()
-    try { $run.Monitor.Stop() } catch { }
-    $historial = @($run.Monitor.GetHistory())
-    $temps = Get-PruebasTemperatureSummary $historial
+    if (-not $run -or -not $run.Current) { return }
+    $paso = $run.CurrentStep
+    $s = $run.Current.GetSnapshot()
+    $run.Elapsed += $s.ElapsedSeconds
+    $muestras = @($run.Monitor.GetHistory() | Where-Object { $_.Time -ge $run.StepStarted })
+    $temps = Get-PruebasTemperatureSummary $muestras
 
     $resultado = 'Correcta'
     if ($s.Errors -gt 0) { $resultado = 'Con errores' }
     elseif ($s.State -eq 'Error') { $resultado = 'Fallo de la prueba' }
     elseif ($s.State -eq 'Detenida') { $resultado = 'Detenida' }
     $motivo = [string]$s.StopReason
+    if ($motivo -like 'Parada automática*') { $run.StopRequested = $true }
 
-    $script:prLastResult = [pscustomobject]@{
-        Test = 'CPU'; Mode = $s.ModeName; Threads = $s.Threads; Kernels = $s.Kernels
-        Started = $run.Started; Ended = Get-Date; PlannedSeconds = $s.DurationSeconds
-        Seconds = [math]::Round($s.ElapsedSeconds, 0); Iterations = $s.Iterations; Errors = $s.Errors
-        ErrorDetails = @($s.ErrorDetails); Result = $resultado; StopReason = $motivo
-        Temperature = $temps; TempLimit = $run.Limit; TempSource = $run.Monitor.TemperatureSource
-        FrequencySource = $run.Monitor.FrequencySource; OnBattery = $run.OnBattery
-        Samples = $historial
+    $registro = [ordered]@{
+        Test = $paso.Kind; Name = $paso.Name; Started = $run.StepStarted; Ended = Get-Date
+        PlannedSeconds = $s.DurationSeconds; Seconds = [math]::Round($s.ElapsedSeconds, 0)
+        Errors = $s.Errors; ErrorDetails = @($s.ErrorDetails); Result = $resultado; StopReason = $motivo
+        Temperature = $temps
     }
-
-    try { $run.Cpu.Dispose() } catch { }
-    try { $run.Monitor.Dispose() } catch { }
-    $script:prRun = $null
-    Set-PruebasControlState -Running $false
-    $script:statusLabel.Text = 'Listo'
-    $script:prProgress.Value = [int][math]::Min(1000, [math]::Max(0, ($s.ElapsedSeconds / [math]::Max(1, $s.DurationSeconds)) * 1000))
+    $detalle = ''
+    switch ($paso.Kind) {
+        'CPU' {
+            $registro.Mode = $s.ModeName; $registro.Threads = $s.Threads; $registro.Kernels = $s.Kernels; $registro.Iterations = $s.Iterations
+            $detalle = ('{0:N0} cálculos verificados' -f $s.Iterations)
+        }
+        'RAM' {
+            $registro.RequestedMB = $s.RequestedMB; $registro.Cycles = $s.Cycles; $registro.VerifiedGB = [math]::Round($s.VerifiedGB, 1)
+            $registro.Threads = $s.Threads; $registro.Patterns = @($s.PatternNames); $registro.Note = $s.Note
+            $detalle = ('{0:N1} GB verificados · {1} ciclos completos de {2} patrones' -f $s.VerifiedGB, $s.Cycles, @($s.PatternNames).Count)
+            if ($s.Note) { Add-TabLog $script:prLog $s.Note 'WARN' }
+        }
+    }
+    [void]$run.Results.Add([pscustomobject]$registro)
+    try { $run.Current.Dispose() } catch { }
+    $run.Current = $null
 
     $textoTemp = 'temperatura de CPU no disponible'
-    if ($temps.Available) { $textoTemp = ('temperatura mín. {0} °C · media {1} °C · máx. {2} °C' -f $temps.Min, $temps.Avg, $temps.Max) }
-    $resumen = ('Prueba de CPU {0}: {1} de {2} · {3:N0} cálculos verificados · {4:N0} errores · carga media {5} % · {6}.' -f $resultado.ToLower(), (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds), $s.Iterations, $s.Errors, $temps.CpuAvg, $textoTemp)
+    if ($temps.Available) { $textoTemp = ('CPU mín. {0} °C · media {1} °C · máx. {2} °C' -f $temps.Min, $temps.Avg, $temps.Max) }
+    if ($temps.Constant) { $textoTemp = ('temperatura de CPU no fiable (valor fijo de {0} °C)' -f $temps.Max) }
+    $resumen = ('{0}: {1} · {2} de {3} · {4} · {5:N0} errores · carga media {6} % · {7}.' -f $paso.Name, $resultado.ToLower(), (Format-PruebasTime $s.ElapsedSeconds), (Format-PruebasTime $s.DurationSeconds), $detalle, $s.Errors, $temps.CpuAvg, $textoTemp)
     $nivel = 'OK'
     if ($resultado -eq 'Con errores' -or $resultado -eq 'Fallo de la prueba') { $nivel = 'ERROR' }
     elseif ($resultado -eq 'Detenida') { $nivel = 'WARN' }
     Add-TabLog $script:prLog $resumen $nivel
     if ($motivo -and $resultado -ne 'Correcta') { Add-TabLog $script:prLog ('Motivo: {0}' -f $motivo) $nivel }
     if ($s.Errors -gt 0) {
-        Add-TabLog $script:prLog 'Un error de cálculo indica que el procesador (o su alimentación, refrigeración o ajustes de BIOS/overclock) no es estable.' 'ERROR'
+        if ($paso.Kind -eq 'RAM') {
+            Add-TabLog $script:prLog 'Un error de memoria indica un módulo de RAM defectuoso, mal asentado o con ajustes (XMP/EXPO, frecuencia, voltaje) inestables.' 'ERROR'
+        } else {
+            Add-TabLog $script:prLog 'Un error de cálculo indica que el procesador (o su alimentación, refrigeración o ajustes de BIOS/overclock) no es estable.' 'ERROR'
+        }
     }
-    $script:lblPrEstado.Text = ('Última prueba: CPU {0} · {1}' -f $resultado.ToLower(), (Get-Date).ToString('HH:mm'))
     Write-Diag ('Pruebas: ' + $resumen)
+}
+
+# Termina la serie de pruebas: para el monitor y deja los resultados listos.
+function Complete-PruebasRun {
+    $run = $script:prRun
+    if (-not $run) { return }
+    $script:prTimer.Stop()
+    if ($run.Current) { Complete-PruebasStep }
+    try { $run.Monitor.Stop() } catch { }
+    $historial = @($run.Monitor.GetHistory())
+    $resultados = @($run.Results)
+    foreach ($pendiente in @($run.Steps | Select-Object -Skip ($run.Index + 1))) {
+        $resultados += [pscustomobject]@{ Test = $pendiente.Kind; Name = $pendiente.Name; Result = 'No realizada'; StopReason = 'la serie de pruebas se detuvo antes'; Errors = 0; Seconds = 0 }
+    }
+    $script:prLastResult = [pscustomobject]@{
+        Started = $run.Started; Ended = Get-Date; Tests = $resultados; TempLimit = $run.Limit
+        TempSource = $run.Monitor.TemperatureSource; FrequencySource = $run.Monitor.FrequencySource
+        OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial)
+    }
+    try { $run.Monitor.Dispose() } catch { }
+    $script:prRun = $null
+    Set-PruebasControlState -Running $false
+    $script:statusLabel.Text = 'Listo'
+
+    $conErrores = @($resultados | Where-Object { $_.Result -eq 'Con errores' -or $_.Result -eq 'Fallo de la prueba' }).Count
+    $sinHacer = @($resultados | Where-Object { $_.Result -eq 'Detenida' -or $_.Result -eq 'No realizada' }).Count
+    $nivel = 'OK'
+    $texto = 'todas correctas'
+    if ($conErrores -gt 0) { $nivel = 'ERROR'; $texto = ('{0} con errores' -f $conErrores) }
+    elseif ($sinHacer -gt 0) { $nivel = 'WARN'; $texto = ('{0} detenidas o sin hacer' -f $sinHacer) }
+    Add-TabLog $script:prLog ('Fin de las pruebas ({0} de {1}): {2}.' -f @($resultados | Where-Object { $_.Result -ne 'No realizada' }).Count, $resultados.Count, $texto) $nivel
+    $script:lblPrEstado.Text = ('Últimas pruebas: {0} · {1}' -f $texto, (Get-Date).ToString('HH:mm'))
+    $script:prProgress.Value = 1000
+    Set-PruebasValue 'Restante' '00:00'
 }
 
 # Al cerrar la ventana: detiene la prueba y espera a que terminen los hilos.
@@ -17764,16 +18499,20 @@ function Stop-PruebasNow {
     $run = $script:prRun
     if (-not $run) { return }
     try { $script:prTimer.Stop() } catch { }
-    try { $run.Cpu.Stop('ventana cerrada') } catch { }
-    try { [void]$run.Cpu.WaitForExit(5000) } catch { }
+    $run.StopRequested = $true
+    if ($run.Current) {
+        try { $run.Current.Stop('ventana cerrada') } catch { }
+        try { [void]$run.Current.WaitForExit(15000) } catch { }
+        try { $run.Current.Dispose() } catch { }
+    }
     try { $run.Monitor.Stop() } catch { }
-    try { $run.Cpu.Dispose() } catch { }
     try { $run.Monitor.Dispose() } catch { }
     $script:prRun = $null
     Write-Diag 'Pruebas: prueba detenida al cerrar la ventana.'
 }
 
 $script:cmbPrModo.add_SelectedIndexChanged({ Update-PruebasModeDetail })
+$script:numPrRamPct.add_ValueChanged({ if ($script:prRamMem) { [void](Update-PruebasRamPlan) } })
 $script:btnPrStart.add_Click({
     try { Start-PruebasRun } catch {
         Add-TabLog $script:prLog ('Error al iniciar la prueba: {0}' -f $_.Exception.Message) 'ERROR'
@@ -17789,8 +18528,10 @@ $script:prTimer.add_Tick({
 $btnPrSave.add_Click({ Save-LogBox $script:prLog 'registro_pruebas' })
 $btnPrClear.add_Click({ $script:prLog.Clear() })
 
+$script:prRamMem = $null
+$script:prRamBusy = $false
 Update-PruebasModeDetail
-Add-TabLog $script:prLog 'Elige el modo y la duración y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
+Add-TabLog $script:prLog 'Marca las pruebas, elige la duración y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
 
 
 # TabPages.Insert no funciona antes de que el control exista en pantalla, así
@@ -18133,8 +18874,9 @@ function Invoke-TabActivated {
             $script:prSplit.SplitterDistance = 400
         } catch { }
         Update-PruebasConfigWidth
-        # El procesador se lee en segundo plano (ver Update-PruebasCpuInfo).
+        # El procesador y la memoria libre se leen en segundo plano.
         Update-PruebasCpuInfo
+        Request-PruebasRamPlan
         return
     }
 
@@ -18910,7 +19652,9 @@ if ($UiSmokeTest) {
         }
         Write-Host ('Pruebas: {0}' -f $script:lblPrEquipo.Text)
         Write-Host ('Modos de CPU: {0} (elegido {1}) | gráfica: {2} | botones: iniciar {3}, detener {4}' -f $script:cmbPrModo.Items.Count, $script:cmbPrModo.Text, [bool]$script:prChart, $script:btnPrStart.Enabled, $script:btnPrStop.Enabled)
-        Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupo CPU {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
+        Write-Host ('Memoria: {0}' -f $script:lblPrRamPlan.Text)
+        Write-Host ('Pruebas marcadas: {0}' -f ((@(Get-PruebasSelectedStep) | ForEach-Object { $_.Text }) -join ' | '))
+        Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupos {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
         $bmpPr = New-Object System.Drawing.Bitmap($script:form.Width, $script:form.Height)
         $script:form.DrawToBitmap($bmpPr, (New-Object System.Drawing.Rectangle(0, 0, $script:form.Width, $script:form.Height)))
         $outPr = Join-Path $env:TEMP 'wintaller_pruebas.png'

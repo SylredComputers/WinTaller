@@ -331,7 +331,7 @@ Recomendación: usa primero **Buscar en Windows Update** (es lo más seguro y no
 
 Pruebas de estrés para comprobar si un equipo es **estable** antes de entregarlo o cuando da fallos raros (bloqueos, reinicios, pantallazos azules). Están programadas desde cero para WinTaller y no cambian nada del sistema: ni planes de energía, ni BIOS, ni servicios. Solo cargan el equipo y comprueban los resultados.
 
-> Esta primera versión incluye la **prueba de procesador (CPU)**. Las pruebas de memoria, disco, estabilidad del sistema, la prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
+Ahora incluye la **prueba de procesador (CPU)** y la **prueba de memoria RAM**. Marca las que quieras con su casilla **Incluir**: se hacen **una detrás de otra** y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. Las pruebas de disco, estabilidad del sistema, la prueba combinada y el informe para el cliente se irán añadiendo en esta misma subpestaña.
 
 ### Prueba de procesador (CPU)
 
@@ -355,7 +355,23 @@ Seguridad:
 - **Parada automática** si la temperatura de la CPU llega al límite. El motivo queda en el registro.
 - Si cierras WinTaller con una prueba en marcha, pide confirmación y la detiene antes de cerrar.
 
-**Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. La frecuencia se calcula con el contador de rendimiento de Windows.
+**Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. Muchas placas devuelven por ACPI un **valor fijo** que no es real (por ejemplo, 27,8 °C o 29,8 °C todo el rato): si la temperatura no cambia ni medio grado con la CPU al máximo, WinTaller lo avisa en el registro y la marca como **no fiable** en el resumen. La frecuencia se calcula con el contador de rendimiento de Windows.
+
+### Prueba de memoria RAM
+
+Reserva una parte de la **memoria libre** y la recorre una y otra vez con **8 patrones de escritura y verificación**: `0x00` (ceros), `0xFF` (unos), `0xAA/0x55` alterno, `0x55/0xAA` alterno, bit 1 desplazado, bit 0 desplazado, aleatorio con semilla (cambia en cada ciclo) y dirección propia (cada posición guarda su propia dirección, para detectar fallos de direccionamiento). Cada dato leído se compara con lo escrito: si no coincide se cuenta como **error de memoria** y el registro anota el patrón, el bloque, la posición, el valor esperado, el leído y cuántos bits cambian.
+
+| Opción | Qué hace |
+|---|---|
+| **Duración** | De 1 a 240 minutos (10 por defecto). Se repiten ciclos completos de los 8 patrones hasta que se acaba el tiempo. |
+| **Memoria libre a probar** | Porcentaje de la memoria libre que se reserva (70 % por defecto, de 10 a 90 %). Nunca se dejan menos de **1 GB libre** para Windows. Debajo se ve cuántos GB se probarán. |
+
+- En vivo se ven la memoria verificada, el patrón en curso, el ciclo y los errores.
+- Al terminar, al detenerla o si falla, la memoria se **libera** siempre.
+- Si Windows no deja reservar todo lo previsto, se prueba lo que se haya podido reservar y se avisa en el registro.
+- Un error de memoria apunta a un módulo defectuoso o mal asentado, o a ajustes de memoria inestables (perfiles XMP/EXPO, frecuencia o voltaje).
+
+> **Importante:** desde Windows solo se puede probar la memoria que el sistema deja libre. Esta prueba **no sustituye a una prueba de memoria desde el arranque**, fuera de Windows, que recorre toda la RAM. Si hay sospechas fundadas de fallo de memoria, haz también esa prueba.
 
 ---
 
