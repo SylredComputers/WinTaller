@@ -4145,12 +4145,14 @@ return [pscustomobject]$res
 # El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
 # antes de -SelfTest, para que la autocomprobación pueda probarlo.
 $script:PruebasEngineSource = @'
-// Motor de pruebas de WinTaller (CPU, memoria RAM, disco y monitor del sistema).
+// Motor de pruebas de WinTaller (CPU, memoria RAM, disco y monitor del sistema con
+// vigilancia de errores de hardware WHEA).
 // Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
 // Windows PowerShell 5.1). Sin código de terceros.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -4677,6 +4679,11 @@ namespace WinTaller.Pruebas
         private string tempError = "";
         private string autoStopReason = "";
         private ulong lastIdle, lastKernel, lastUser;
+        private EventLogWatcher wheaWatcher;
+        private string wheaStatus = "sin vigilar";
+        private int wheaErrors;
+        private int wheaWarnings;
+        private readonly List<string> wheaDetails = new List<string>();
 
         public double CpuTempLimit = 95.0;
 
@@ -4690,6 +4697,10 @@ namespace WinTaller.Pruebas
         public string TemperatureSource { get { lock (sync) { return temperatureSource; } } }
         public string TemperatureError { get { lock (sync) { return tempError; } } }
         public string AutoStopReason { get { lock (sync) { return autoStopReason; } } }
+        public string WheaStatus { get { lock (sync) { return wheaStatus; } } }
+        public int WheaErrors { get { lock (sync) { return wheaErrors; } } }
+        public int WheaWarnings { get { lock (sync) { return wheaWarnings; } } }
+        public string[] WheaDetails { get { lock (sync) { return wheaDetails.ToArray(); } } }
 
         public void Guard(IStressTest test)
         {
@@ -4714,6 +4725,7 @@ namespace WinTaller.Pruebas
                     perfCounter = null;
                 }
             }
+            StartWheaWatch();
             thread = new Thread(Loop);
             thread.IsBackground = true;
             thread.Name = "WinTaller monitor";
@@ -4728,6 +4740,80 @@ namespace WinTaller.Pruebas
             if (t != null) { t.Join(3000); }
             thread = null;
             if (perfCounter != null) { try { perfCounter.Dispose(); } catch (Exception) { } perfCounter = null; }
+            EventLogWatcher w = wheaWatcher;
+            wheaWatcher = null;
+            if (w != null)
+            {
+                try { w.Enabled = false; } catch (Exception) { }
+                try { w.Dispose(); } catch (Exception) { }
+            }
+        }
+
+        // Vigila en directo el registro Sistema: un error de hardware WHEA (nivel
+        // crítico o error) durante las pruebas las detiene; los corregidos
+        // (avisos) se cuentan para el resultado.
+        private void StartWheaWatch()
+        {
+            if (wheaWatcher != null) { return; }
+            try
+            {
+                EventLogQuery consulta = new EventLogQuery("System", PathType.LogName, "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger']]]");
+                EventLogWatcher vigilante = new EventLogWatcher(consulta);
+                vigilante.EventRecordWritten += OnWheaRecord;
+                vigilante.Enabled = true;
+                wheaWatcher = vigilante;
+                lock (sync) { wheaStatus = "vigilando"; }
+            }
+            catch (Exception ex)
+            {
+                lock (sync) { wheaStatus = "no disponible: " + ex.Message; }
+            }
+        }
+
+        private void OnWheaRecord(object sender, EventRecordWrittenEventArgs e)
+        {
+            if (e == null || e.EventRecord == null) { return; }
+            using (EventRecord r = e.EventRecord)
+            {
+                int nivel = r.Level.HasValue ? r.Level.Value : 4;
+                string texto = "";
+                try { texto = r.FormatDescription() ?? ""; } catch (Exception) { }
+                int salto = texto.IndexOfAny(new char[] { '\r', '\n' });
+                if (salto > 0) { texto = texto.Substring(0, salto); }
+                if (texto.Length > 200) { texto = texto.Substring(0, 200); }
+                RegisterWhea(r.Id, nivel, texto, r.TimeCreated.HasValue ? r.TimeCreated.Value : DateTime.Now);
+            }
+        }
+
+        // Solo para la autocomprobación: hace lo mismo que un error WHEA real.
+        public void SimulateWhea(string text)
+        {
+            RegisterWhea(0, 2, text ?? "", DateTime.Now);
+        }
+
+        private void RegisterWhea(int id, int level, string text, DateTime time)
+        {
+            bool grave = level >= 1 && level <= 2;
+            List<IStressTest> aDetener = null;
+            string motivo;
+            lock (sync)
+            {
+                if (grave) { wheaErrors++; } else { wheaWarnings++; }
+                motivo = string.Format("{0:HH\\:mm\\:ss} · WHEA {1} (id {2}){3}", time, grave ? "error" : "aviso corregido", id, string.IsNullOrEmpty(text) ? "" : ": " + text);
+                if (wheaDetails.Count < 25) { wheaDetails.Add(motivo); }
+                if (grave && guarded.Count > 0)
+                {
+                    autoStopReason = "error de hardware WHEA (id " + id + ")";
+                    aDetener = new List<IStressTest>(guarded);
+                }
+            }
+            if (aDetener != null)
+            {
+                foreach (IStressTest t in aDetener)
+                {
+                    if (t.IsRunning) { t.Stop("Parada automática: error de hardware WHEA (id " + id + ")"); }
+                }
+            }
         }
 
         public MonitorSample Current { get { lock (sync) { return current; } } }
@@ -5750,19 +5836,21 @@ function Initialize-PruebasEngine {
         $resultado.Simd = [bool]$tipo::SimdAvailable
     } else {
         $intentos = New-Object System.Collections.ArrayList
+        # System.Core trae la vigilancia del Visor de eventos (EventLogWatcher).
+        $base = @('System.Management', ([System.Diagnostics.Eventing.Reader.EventLogWatcher].Assembly.Location))
         try {
             Add-Type -AssemblyName System.Numerics -ErrorAction Stop
             $vector = 'System.Numerics.Vector4' -as [type]
             $entero = 'System.Numerics.BigInteger' -as [type]
             if ($vector -and $vector.Assembly.Location) {
-                $refs = @('System.Management', $vector.Assembly.Location)
+                $refs = @($base + $vector.Assembly.Location)
                 if ($entero -and $entero.Assembly.Location) { $refs += $entero.Assembly.Location }
                 [void]$intentos.Add(@{ Simd = $true; Code = ("#define WT_SIMD`r`n" + $script:PruebasEngineSource); Refs = @($refs | Select-Object -Unique) })
             }
         } catch {
             Write-Diag ('Pruebas: System.Numerics no disponible: ' + $_.Exception.Message)
         }
-        [void]$intentos.Add(@{ Simd = $false; Code = $script:PruebasEngineSource; Refs = @('System.Management') })
+        [void]$intentos.Add(@{ Simd = $false; Code = $script:PruebasEngineSource; Refs = @($base | Select-Object -Unique) })
         foreach ($intento in $intentos) {
             try {
                 Add-Type -TypeDefinition $intento.Code -Language CSharp -ReferencedAssemblies $intento.Refs -IgnoreWarnings -ErrorAction Stop
@@ -6142,6 +6230,167 @@ function Invoke-PruebasDiskSelfCheck {
     return $res
 }
 
+# Eventos de estabilidad del registro Sistema entre dos fechas: errores de
+# hardware (WHEA), pantallazos azules, reinicios y apagados inesperados y
+# errores de disco. Cada origen se consulta por separado: si un driver no
+# existe en este equipo, su consulta falla sola sin afectar a las demás.
+# Severity: BAD (grave) o WARN (aviso). No toca la interfaz.
+function Get-PruebasStabilityEvent {
+    param([datetime]$Since, [datetime]$Until = (Get-Date), [int]$MaxPerSource = 200)
+    $origenes = @(
+        @{ Category = 'Error de hardware (WHEA)'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = $null },
+        @{ Category = 'Pantallazo azul'; Provider = 'Microsoft-Windows-WER-SystemErrorReporting'; Ids = @(1001) },
+        @{ Category = 'Pantallazo azul'; Provider = 'BugCheck'; Ids = @(1001) },
+        @{ Category = 'Reinicio sin apagado correcto'; Provider = 'Microsoft-Windows-Kernel-Power'; Ids = @(41) },
+        @{ Category = 'Apagado inesperado'; Provider = 'EventLog'; Ids = @(6008) },
+        @{ Category = 'Error de disco'; Provider = 'disk'; Ids = @(7, 11, 51, 153, 157) },
+        @{ Category = 'Error de disco'; Provider = 'Ntfs'; Ids = @(55) },
+        @{ Category = 'Error de disco'; Provider = 'Microsoft-Windows-Ntfs'; Ids = @(55) },
+        @{ Category = 'Error de disco'; Provider = 'stornvme'; Ids = @(11, 129) },
+        @{ Category = 'Error de disco'; Provider = 'storahci'; Ids = @(11, 129) },
+        @{ Category = 'Error de disco'; Provider = 'iaStorAC'; Ids = @(9, 129) },
+        @{ Category = 'Error de disco'; Provider = 'iaStorAVC'; Ids = @(9, 129) },
+        @{ Category = 'Error de disco'; Provider = 'iaStorA'; Ids = @(9, 129) }
+    )
+    $textosDisco = @{
+        7 = 'sector defectuoso'; 11 = 'error de la controladora'; 51 = 'error al leer o escribir la paginación'
+        55 = 'estructura del sistema de archivos dañada'; 129 = 'reinicio del dispositivo de almacenamiento'
+        153 = 'operación repetida por un error'; 157 = 'disco quitado de repente'; 9 = 'el dispositivo no respondió a tiempo'
+    }
+    $lista = New-Object System.Collections.ArrayList
+    foreach ($o in $origenes) {
+        $filtro = @{ LogName = 'System'; ProviderName = $o.Provider; StartTime = $Since; EndTime = $Until }
+        if ($o.Ids) { $filtro.Id = $o.Ids }
+        $eventos = @()
+        try { $eventos = @(Get-WinEvent -FilterHashtable $filtro -MaxEvents $MaxPerSource -ErrorAction Stop) } catch { $eventos = @() }
+        foreach ($e in $eventos) {
+            $nivel = [int]$e.Level
+            $gravedad = 'WARN'
+            $detalle = ''
+            $mensaje = ''
+            try { $mensaje = ([string]$e.Message -split "`r?`n")[0] } catch { }
+            if ($mensaje.Length -gt 160) { $mensaje = $mensaje.Substring(0, 160) + '...' }
+            switch ($o.Category) {
+                'Error de hardware (WHEA)' {
+                    if ($nivel -ge 1 -and $nivel -le 2) { $gravedad = 'BAD'; $detalle = 'error de hardware' } else { $detalle = 'error de hardware corregido' }
+                    if ($mensaje) { $detalle += ': ' + $mensaje }
+                }
+                'Pantallazo azul' {
+                    $gravedad = 'BAD'
+                    $codigo = [regex]::Match([string]$e.Message, '0x[0-9a-fA-F]{8}')
+                    if ($codigo.Success) { $detalle = 'código ' + $codigo.Value }
+                }
+                'Reinicio sin apagado correcto' {
+                    # Con código de pantallazo, el reinicio lo causó un pantallazo
+                    # azul aunque Windows no llegara a guardar el evento 1001.
+                    try {
+                        $valor = [int64]($e.Properties[0].Value)
+                        if ($valor -ne 0) {
+                            $gravedad = 'BAD'
+                            $detalle = ('pantallazo azul, código 0x{0:X}' -f $valor)
+                        }
+                    } catch { }
+                }
+                'Error de disco' {
+                    if (@(7, 51, 55) -contains $e.Id) { $gravedad = 'BAD' }
+                    $detalle = [string]$textosDisco[[int]$e.Id]
+                    if ($mensaje) { $detalle += ' · ' + $mensaje }
+                }
+            }
+            [void]$lista.Add([pscustomobject]@{
+                Time = $e.TimeCreated; Category = $o.Category; Provider = $o.Provider; Id = [int]$e.Id
+                Level = $nivel; Severity = $gravedad; Detail = $detalle
+            })
+        }
+    }
+    return @($lista | Sort-Object Time -Descending)
+}
+
+# Resumen de los eventos: cuántos hay de cada tipo, cuáles han ocurrido durante
+# las pruebas y el resultado. Con errores = algo grave durante las pruebas;
+# con avisos = cualquier otro evento del periodo revisado.
+function Get-PruebasStabilitySummary {
+    param([object[]]$Events, [datetime]$RunStart = [datetime]::MaxValue)
+    $todos = @($Events | Where-Object { $_ })
+    $durante = @($todos | Where-Object { $_.Time -ge $RunStart })
+    $res = [pscustomobject]@{
+        Total = $todos.Count; Bad = @($todos | Where-Object { $_.Severity -eq 'BAD' }).Count
+        Warn = @($todos | Where-Object { $_.Severity -eq 'WARN' }).Count
+        During = $durante.Count; DuringBad = @($durante | Where-Object { $_.Severity -eq 'BAD' }).Count
+        Result = 'Correcta'; Categories = @()
+    }
+    $res.Categories = @($todos | Group-Object Category | Sort-Object Name | ForEach-Object {
+        [pscustomobject]@{
+            Name = $_.Name; Count = $_.Count; Bad = @($_.Group | Where-Object { $_.Severity -eq 'BAD' }).Count
+            During = @($_.Group | Where-Object { $_.Time -ge $RunStart }).Count; Last = ($_.Group | Sort-Object Time -Descending | Select-Object -First 1).Time
+        }
+    })
+    if ($res.DuringBad -gt 0) { $res.Result = 'Con errores' }
+    elseif ($res.Total -gt 0) { $res.Result = 'Con avisos' }
+    return $res
+}
+
+# Autocomprobación de la estabilidad (-SelfTest): clasificación con eventos de
+# ejemplo, lectura real del registro Sistema y un WHEA simulado que debe parar
+# una prueba de CPU.
+function Invoke-PruebasStabilitySelfCheck {
+    $res = [pscustomobject]@{ Ok = $false; Days = 7; Found = 0; Seconds = 0.0; Summary = ''; WheaStatus = ''; WheaStop = $false; Problems = @() }
+    $problemas = New-Object System.Collections.ArrayList
+    $inicio = Get-Date
+    $ejemplo = @(
+        [pscustomobject]@{ Time = $inicio.AddDays(-3); Category = 'Pantallazo azul'; Severity = 'BAD' },
+        [pscustomobject]@{ Time = $inicio.AddMinutes(1); Category = 'Error de hardware (WHEA)'; Severity = 'WARN' }
+    )
+    $sumA = Get-PruebasStabilitySummary $ejemplo -RunStart $inicio
+    $ejemplo += [pscustomobject]@{ Time = $inicio.AddMinutes(2); Category = 'Error de disco'; Severity = 'BAD' }
+    $sumB = Get-PruebasStabilitySummary $ejemplo -RunStart $inicio
+    $sumC = Get-PruebasStabilitySummary @() -RunStart $inicio
+    if ($sumA.Result -ne 'Con avisos' -or $sumA.During -ne 1 -or $sumB.Result -ne 'Con errores' -or $sumB.DuringBad -ne 1 -or $sumC.Result -ne 'Correcta' -or @($sumB.Categories).Count -ne 3) {
+        [void]$problemas.Add('la clasificación de los eventos no da lo esperado')
+    }
+    $reloj = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $reales = @(Get-PruebasStabilityEvent -Since ((Get-Date).AddDays(-7)))
+        $res.Found = $reales.Count
+        $resumenReal = Get-PruebasStabilitySummary $reales
+        $res.Summary = (($resumenReal.Categories | ForEach-Object { '{0}: {1}' -f $_.Name, $_.Count }) -join ' | ')
+    } catch {
+        [void]$problemas.Add('no se pudo leer el registro Sistema: ' + $_.Exception.Message)
+    }
+    $reloj.Stop()
+    $res.Seconds = [math]::Round($reloj.Elapsed.TotalSeconds, 2)
+
+    $motor = Initialize-PruebasEngine
+    if ($motor.Ok) {
+        $monitor = $null
+        $cpu = $null
+        try {
+            $monitor = New-Object WinTaller.Pruebas.SystemMonitor -ArgumentList @(500, [double]0)
+            $monitor.Start()
+            $res.WheaStatus = $monitor.WheaStatus
+            $cpu = New-Object WinTaller.Pruebas.CpuStress -ArgumentList @(0, 1)
+            $monitor.Guard($cpu)
+            $cpu.Start(30)
+            Start-Sleep -Milliseconds 800
+            $monitor.SimulateWhea('simulado por la autocomprobación')
+            [void]$cpu.WaitForExit(15000)
+            $s = $cpu.GetSnapshot()
+            $res.WheaStop = ($s.State -eq 'Detenida' -and $s.StopReason -like '*WHEA*' -and $monitor.WheaErrors -eq 1)
+            if (-not $res.WheaStop) { [void]$problemas.Add(('un error WHEA no ha detenido la prueba (estado {0}, motivo {1})' -f $s.State, $s.StopReason)) }
+        } catch {
+            [void]$problemas.Add('excepción: ' + $_.Exception.Message)
+        } finally {
+            if ($cpu) { try { $cpu.Dispose() } catch { } }
+            if ($monitor) { try { $monitor.Dispose() } catch { } }
+        }
+    } else {
+        [void]$problemas.Add('el motor no compila: ' + $motor.Error)
+    }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
 
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
@@ -6276,6 +6525,16 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Pruebas de disco: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: estabilidad del sistema ---'
+    $autoEstab = Invoke-PruebasStabilitySelfCheck
+    Write-Host ('Visor de eventos (últimos {0} días): {1} eventos en {2:N2} s | {3}' -f $autoEstab.Days, $autoEstab.Found, $autoEstab.Seconds, $autoEstab.Summary)
+    Write-Host ('Vigilancia WHEA en vivo: {0} | un error WHEA simulado detiene la prueba: {1}' -f $autoEstab.WheaStatus, $autoEstab.WheaStop)
+    if (-not $autoEstab.Ok) {
+        foreach ($p in @($autoEstab.Problems)) { Write-Host ('ERROR (Pruebas estabilidad): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Pruebas de estabilidad: autocomprobación correcta.'
     exit 0
 }
 
@@ -18532,6 +18791,27 @@ $prDiskTable.Controls.Add($script:lblPrDiskNote, 0, 4)
 $prDiskTable.SetColumnSpan($script:lblPrDiskNote, 2)
 $script:prDiskTargets = @()
 
+# --- Estabilidad del sistema ---
+$script:grpPrEvents = New-PruebasGroup 'Estabilidad del sistema' 2 190
+$prEventsTable = $script:grpPrEvents.Tag
+$prConfig.Controls.Add($script:grpPrEvents)
+
+$script:chkPrEvents = New-Object System.Windows.Forms.CheckBox
+$script:chkPrEvents.Text = 'Revisar el Visor de eventos al terminar'
+$script:chkPrEvents.Checked = $true
+$script:chkPrEvents.Dock = 'Fill'
+$prEventsTable.Controls.Add($script:chkPrEvents, 0, 0)
+$prEventsTable.SetColumnSpan($script:chkPrEvents, 2)
+
+$prEventsTable.Controls.Add((New-PruebasFieldLabel 'Días anteriores a revisar'), 0, 1)
+$script:numPrEventDays = New-PruebasNumber 1 365 30
+$prEventsTable.Controls.Add($script:numPrEventDays, 1, 1)
+
+$script:lblPrEventsNote = New-PruebasNote
+$script:lblPrEventsNote.Text = 'Busca errores de hardware (WHEA), pantallazos azules, reinicios y apagados inesperados y errores de disco en esos días y durante las pruebas. Mientras duran las pruebas se vigilan los errores WHEA: si aparece uno, se detienen.'
+$prEventsTable.Controls.Add($script:lblPrEventsNote, 0, 2)
+$prEventsTable.SetColumnSpan($script:lblPrEventsNote, 2)
+
 # --- Avisos ---
 $grpPrAviso = New-Object System.Windows.Forms.GroupBox
 $grpPrAviso.Text = 'Antes de empezar'
@@ -18906,7 +19186,7 @@ function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
-    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp)) {
+    foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp, $script:chkPrEvents, $script:numPrEventDays)) {
         $c.Enabled = -not $Running
     }
 }
@@ -18969,6 +19249,10 @@ function Get-PruebasSelectedStep {
             $estimado = [int][math]::Ceiling((40 + $gb * 16) / 60)
             [void]$pasos.Add([pscustomobject]@{ Kind = 'DISK'; Name = 'Disco'; Minutes = $estimado; Letter = $unidad.Letter; Root = $unidad.Root; FileGB = $gb; Folder = (Get-PruebasDiskFolder $unidad.Root); Text = ('Disco {0}:, archivo de {1} GB (unos {2} min)' -f $unidad.Letter, $gb, $estimado) })
         }
+    }
+    if ($script:chkPrEvents.Checked) {
+        $dias = [int]$script:numPrEventDays.Value
+        [void]$pasos.Add([pscustomobject]@{ Kind = 'EVENTS'; Name = 'Estabilidad del sistema'; Minutes = 1; Days = $dias; Text = ('Estabilidad del sistema: Visor de eventos de los últimos {0} días y durante las pruebas' -f $dias) })
     }
     return @($pasos)
 }
@@ -19061,6 +19345,7 @@ function Start-PruebasRun {
         Results = (New-Object System.Collections.ArrayList); LoggedErrors = 0; TempChecked = $false; TempFixedWarned = $false
         StopRequested = $false; Elapsed = 0.0; DiskLimit = [int]$script:numPrDiskTemp.Value; DiskTemps = (New-Object System.Collections.ArrayList)
         DiskSensorBusy = $false; DiskSensorAt = [datetime]::MinValue; DiskTempWarned = $false; Smart = $null
+        AutoStopped = $false; EventsBusy = $false; LoggedWhea = 0; WheaChecked = $false
     }
     if ($script:prChart) {
         foreach ($serie in $script:prChart.Series) { $serie.Points.Clear() }
@@ -19077,10 +19362,20 @@ function Start-PruebasRun {
 # Arranca la siguiente prueba de la lista. Devuelve $false si no quedan.
 function Start-PruebasNextStep {
     $run = $script:prRun
-    if (-not $run -or $run.StopRequested) { return $false }
+    if (-not $run) { return $false }
     $run.Index++
+    # Tras Detener no se hace nada más. Tras una parada automática (temperatura o
+    # WHEA) solo la revisión del Visor de eventos, que ayuda a ver la causa.
+    while ($run.Index -lt $run.Steps.Count) {
+        $siguiente = $run.Steps[$run.Index]
+        if (-not $run.StopRequested) { break }
+        if ($run.AutoStopped -and $siguiente.Kind -eq 'EVENTS') { break }
+        [void]$run.Results.Add([pscustomobject]@{ Test = $siguiente.Kind; Name = $siguiente.Name; Result = 'No realizada'; StopReason = 'la serie de pruebas se detuvo antes'; Errors = 0; Seconds = 0 })
+        $run.Index++
+    }
     if ($run.Index -ge $run.Steps.Count) { return $false }
     $paso = $run.Steps[$run.Index]
+    if ($paso.Kind -eq 'EVENTS') { return (Start-PruebasEventsStep $paso) }
     $motor = $null
     try {
         switch ($paso.Kind) {
@@ -19120,6 +19415,98 @@ function Start-PruebasNextStep {
     return $true
 }
 
+# Revisión del Visor de eventos: va en segundo plano y no tiene motor.
+function Start-PruebasEventsStep {
+    param($Paso)
+    $run = $script:prRun
+    $run.Current = $null
+    $run.CurrentStep = $Paso
+    $run.StepStarted = Get-Date
+    $run.EventsBusy = $true
+    $desde = $run.Started.AddDays(-[int]$Paso.Days)
+    Add-TabLog $script:prLog ('Prueba {0} de {1}: estabilidad del sistema. Visor de eventos desde el {2:dd/MM/yyyy HH:mm} ({3} días antes de empezar) hasta ahora.' -f ($run.Index + 1), $run.Steps.Count, $desde, $Paso.Days) 'STEP'
+    $script:statusLabel.Text = 'Revisando el Visor de eventos...'
+    try {
+        Start-BackgroundCall -Name 'Visor de eventos (Pruebas)' -Functions @('Get-PruebasStabilityEvent') `
+            -Variables @{ prDesde = $desde } `
+            -Command '[pscustomobject]@{ Events = @(Get-PruebasStabilityEvent -Since $prDesde) }' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasEventsStep $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasEventsStep $null $_.Exception.Message
+    }
+    return $true
+}
+
+function Complete-PruebasEventsStep {
+    param($Result, [string]$ErrorMessage)
+    $run = $script:prRun
+    if (-not $run -or -not $run.EventsBusy) { return }
+    $run.EventsBusy = $false
+    $paso = $run.CurrentStep
+    $segundos = [math]::Round(((Get-Date) - $run.StepStarted).TotalSeconds, 0)
+    if (-not $Result) {
+        Add-TabLog $script:prLog ('No se pudo leer el Visor de eventos: {0}' -f $ErrorMessage) 'ERROR'
+        [void]$run.Results.Add([pscustomobject]@{ Test = 'EVENTS'; Name = $paso.Name; Started = $run.StepStarted; Ended = Get-Date; Seconds = $segundos; Days = $paso.Days; Result = 'Fallo de la prueba'; StopReason = $ErrorMessage; Errors = 0; Events = @() })
+    } else {
+        $eventos = @($Result.Events | Where-Object { $_ })
+        $resumen = Get-PruebasStabilitySummary $eventos -RunStart $run.Started
+        if ($resumen.Total -eq 0) {
+            Add-TabLog $script:prLog ('Visor de eventos: sin errores de hardware, pantallazos azules, reinicios inesperados ni errores de disco en los últimos {0} días ni durante las pruebas.' -f $paso.Days) 'OK'
+        }
+        foreach ($c in $resumen.Categories) {
+            $nivel = 'WARN'
+            if ($c.Bad -gt 0) { $nivel = 'ERROR' }
+            $durante = ''
+            if ($c.During -gt 0) { $durante = (' ({0} durante las pruebas)' -f $c.During) }
+            Add-TabLog $script:prLog ('{0}: {1}{2} · el último el {3:dd/MM/yyyy HH:mm}' -f $c.Name, $c.Count, $durante, $c.Last) $nivel
+        }
+        foreach ($e in @($eventos | Select-Object -First 10)) {
+            $nivel = 'WARN'
+            if ($e.Severity -eq 'BAD') { $nivel = 'ERROR' }
+            $texto = ('  {0:dd/MM/yyyy HH:mm} · {1} (id {2}, {3})' -f $e.Time, $e.Category, $e.Id, $e.Provider)
+            if ($e.Detail) { $texto += (' · ' + $e.Detail) }
+            Add-TabLog $script:prLog $texto $nivel
+        }
+        if ($eventos.Count -gt 10) { Add-TabLog $script:prLog ('  ... y {0} más.' -f ($eventos.Count - 10)) }
+        $resultado = $resumen.Result
+        $nivelFinal = 'OK'
+        if ($resultado -eq 'Con errores') { $nivelFinal = 'ERROR' } elseif ($resultado -eq 'Con avisos') { $nivelFinal = 'WARN' }
+        Add-TabLog $script:prLog ('Estabilidad del sistema: {0} · {1} eventos ({2} graves), {3} durante las pruebas · {4} s.' -f $resultado.ToLower(), $resumen.Total, $resumen.Bad, $resumen.During, $segundos) $nivelFinal
+        [void]$run.Results.Add([pscustomobject]@{
+            Test = 'EVENTS'; Name = $paso.Name; Started = $run.StepStarted; Ended = Get-Date; Seconds = $segundos
+            Days = $paso.Days; Since = $run.Started.AddDays(-[int]$paso.Days); Result = $resultado; StopReason = ''
+            Errors = $resumen.DuringBad; Events = $eventos; Summary = $resumen
+        })
+    }
+    $run.CurrentStep = $null
+    $script:statusLabel.Text = 'Listo'
+    if (-not (Start-PruebasNextStep)) { Complete-PruebasRun }
+}
+
+# Errores de hardware (WHEA) que el monitor ha visto en directo.
+function Update-PruebasWhea {
+    $run = $script:prRun
+    if (-not $run) { return }
+    if (-not $run.WheaChecked) {
+        $run.WheaChecked = $true
+        $estado = $run.Monitor.WheaStatus
+        if ($estado -eq 'vigilando') {
+            Add-TabLog $script:prLog 'Vigilancia de errores de hardware (WHEA) activa: si aparece uno, las pruebas se detienen.'
+        } else {
+            Add-TabLog $script:prLog ('No se pueden vigilar en directo los errores de hardware (WHEA): {0}. Se revisarán al final en el Visor de eventos.' -f $estado) 'WARN'
+        }
+    }
+    $total = $run.Monitor.WheaErrors + $run.Monitor.WheaWarnings
+    if ($total -le $run.LoggedWhea) { return }
+    $detalles = @($run.Monitor.WheaDetails)
+    for ($i = [int][math]::Min($run.LoggedWhea, $detalles.Count); $i -lt $detalles.Count; $i++) {
+        $nivel = 'WARN'
+        if ($detalles[$i] -like '*WHEA error*') { $nivel = 'ERROR' }
+        Add-TabLog $script:prLog ('Error de hardware durante las pruebas: {0}' -f $detalles[$i]) $nivel
+    }
+    $run.LoggedWhea = $total
+}
+
 function Stop-PruebasRun {
     param([string]$Reason = 'detenida por el técnico')
     $run = $script:prRun
@@ -19135,6 +19522,13 @@ function Step-PruebasRun {
     $run = $script:prRun
     if (-not $run) {
         $script:prTimer.Stop()
+        return
+    }
+    Update-PruebasWhea
+    if ($run.EventsBusy) {
+        $script:lblPrEstado.Text = ('{0}/{1} · Estabilidad del sistema: revisando el Visor de eventos... {2}' -f ($run.Index + 1), $run.Steps.Count, (Format-PruebasTime ((Get-Date) - $run.StepStarted).TotalSeconds))
+        $script:prProgress.Value = 1000
+        Set-PruebasValue 'Restante' '00:00'
         return
     }
     if (-not $run.Current) { Complete-PruebasRun; return }
@@ -19284,7 +19678,7 @@ function Complete-PruebasStep {
     elseif ($s.State -eq 'Error') { $resultado = 'Fallo de la prueba' }
     elseif ($s.State -eq 'Detenida') { $resultado = 'Detenida' }
     $motivo = [string]$s.StopReason
-    if ($motivo -like 'Parada automática*') { $run.StopRequested = $true }
+    if ($motivo -like 'Parada automática*') { $run.StopRequested = $true; $run.AutoStopped = $true }
 
     $registro = [ordered]@{
         Test = $paso.Kind; Name = $paso.Name; Started = $run.StepStarted; Ended = Get-Date
@@ -19372,7 +19766,8 @@ function Complete-PruebasRun {
         Started = $run.Started; Ended = Get-Date; Tests = $resultados; TempLimit = $run.Limit
         TempSource = $run.Monitor.TemperatureSource; FrequencySource = $run.Monitor.FrequencySource
         OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial -KnownFixed:$script:prTempFixed)
-        Smart = $run.Smart
+        Smart = $run.Smart; WheaErrors = $run.Monitor.WheaErrors; WheaWarnings = $run.Monitor.WheaWarnings
+        WheaDetails = @($run.Monitor.WheaDetails); WheaStatus = $run.Monitor.WheaStatus
     }
     try { $run.Monitor.Dispose() } catch { }
     $script:prRun = $null
@@ -19381,10 +19776,12 @@ function Complete-PruebasRun {
 
     $conErrores = @($resultados | Where-Object { $_.Result -eq 'Con errores' -or $_.Result -eq 'Fallo de la prueba' }).Count
     $sinHacer = @($resultados | Where-Object { $_.Result -eq 'Detenida' -or $_.Result -eq 'No realizada' }).Count
+    $conAvisos = @($resultados | Where-Object { $_.Result -eq 'Con avisos' }).Count
     $nivel = 'OK'
     $texto = 'todas correctas'
     if ($conErrores -gt 0) { $nivel = 'ERROR'; $texto = ('{0} con errores' -f $conErrores) }
     elseif ($sinHacer -gt 0) { $nivel = 'WARN'; $texto = ('{0} detenidas o sin hacer' -f $sinHacer) }
+    elseif ($conAvisos -gt 0) { $nivel = 'WARN'; $texto = ('{0} con avisos' -f $conAvisos) }
     Add-TabLog $script:prLog ('Fin de las pruebas ({0} de {1}): {2}.' -f @($resultados | Where-Object { $_.Result -ne 'No realizada' }).Count, $resultados.Count, $texto) $nivel
     $script:lblPrEstado.Text = ('Últimas pruebas: {0} · {1}' -f $texto, (Get-Date).ToString('HH:mm'))
     $script:prProgress.Value = 1000
@@ -20556,6 +20953,7 @@ if ($UiSmokeTest) {
         Write-Host ('Modos de CPU: {0} (elegido {1}) | gráfica: {2} | botones: iniciar {3}, detener {4}' -f $script:cmbPrModo.Items.Count, $script:cmbPrModo.Text, [bool]$script:prChart, $script:btnPrStart.Enabled, $script:btnPrStop.Enabled)
         Write-Host ('Memoria: {0}' -f $script:lblPrRamPlan.Text)
         Write-Host ('Disco: {0} | {1}' -f $script:cmbPrDisk.Text, $script:lblPrDiskNote.Text)
+        Write-Host ('Estabilidad: {0} · {1} días' -f $script:chkPrEvents.Checked, $script:numPrEventDays.Value)
         Write-Host ('Pruebas marcadas: {0}' -f ((@(Get-PruebasSelectedStep) | ForEach-Object { $_.Text }) -join ' | '))
         Write-Host ('Split pruebas: distancia {0}, panel1 {1} px, panel2 {2} px | grupos {3} px' -f $script:prSplit.SplitterDistance, $script:prSplit.Panel1.Width, $script:prSplit.Panel2.Width, $script:grpPrCpu.Width)
         $bmpPr = New-Object System.Drawing.Bitmap($script:form.Width, $script:form.Height)
