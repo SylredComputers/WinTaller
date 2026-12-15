@@ -331,7 +331,7 @@ Recomendación: usa primero **Buscar en Windows Update** (es lo más seguro y no
 
 Pruebas de estrés para comprobar si un equipo es **estable** antes de entregarlo o cuando da fallos raros (bloqueos, reinicios, pantallazos azules). Están programadas desde cero para WinTaller y no cambian nada del sistema: ni planes de energía, ni BIOS, ni servicios. Solo cargan el equipo y comprueban los resultados.
 
-Incluye la **prueba de procesador (CPU)**, la **prueba de memoria RAM**, la **prueba de disco**, la **prueba combinada** (CPU y RAM a la vez) y la revisión de **estabilidad del sistema**. Marca las que quieras con su casilla: se hacen **una detrás de otra** en ese orden y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. El informe para el cliente se añadirá en esta misma subpestaña.
+Incluye la **prueba de procesador (CPU)**, la **prueba de memoria RAM**, la **prueba de disco**, la **prueba combinada** (CPU y RAM a la vez) y la revisión de **estabilidad del sistema**. Marca las que quieras con su casilla: se hacen **una detrás de otra** en ese orden y la confirmación inicial muestra la lista y el tiempo total. **Detener** para la prueba en curso y no empieza las siguientes. Al terminar, el registro resume cada prueba y el conjunto. Al terminar se crea solo el **informe para el cliente**.
 
 ### Perfiles
 
@@ -384,6 +384,23 @@ Al terminar las demás pruebas revisa el **Visor de eventos** (registro Sistema)
 El registro muestra cuántos hay de cada tipo, cuántos han ocurrido **durante las pruebas** y el detalle de los 10 más recientes. El resultado es **con errores** si algo grave ha pasado durante las pruebas y **con avisos** si hay cualquier evento en el periodo revisado.
 
 Además, **mientras duran las pruebas se vigilan en directo los errores WHEA**. Si aparece un error de hardware, todas las pruebas se detienen y el motivo queda en el registro; los errores corregidos se anotan sin parar. Después de una parada automática (por temperatura o WHEA) no se hacen las pruebas que faltan, pero sí la revisión del Visor de eventos.
+
+### Informe para el cliente
+
+Al terminar cada serie de pruebas se crea solo un informe en **`Documentos\WinTaller\Informes\Pruebas-<EQUIPO>-<fecha>.html`**, con el mismo estilo que el informe del equipo. En el registro aparece el **veredicto** con sus motivos.
+
+| Botón | Qué hace |
+|---|---|
+| **Abrir informe** | Abre en el navegador el informe de las últimas pruebas. |
+| **Imprimir / PDF** | Lo abre para imprimirlo o guardarlo como PDF (botón del propio informe o Ctrl+P). |
+
+Contenido del informe: veredicto con sus motivos, datos del equipo (modelo, placa, número de serie, CPU, RAM, gráfica, discos y Windows), resumen y detalle de cada prueba, temperaturas mínima, media y máxima con una **gráfica** de carga y temperatura (SVG, sin dependencias externas), estado SMART de los discos, eventos del Visor de eventos y errores WHEA durante las pruebas. Al pie lleva «Informe generado por WinTaller · desarrollado por Sylred Computers» y el aviso de confidencialidad.
+
+| Veredicto | Cuándo |
+|---|---|
+| **APTO** | Todas las pruebas sin errores y nada en el Visor de eventos. |
+| **CON AVISOS** | Pruebas detenidas o sin hacer, incidencias en los días revisados (pantallazos, errores de disco, reinicios), avisos SMART, CPU a 90 °C o más, disco a 60 °C o más, errores WHEA corregidos o pruebas con batería. |
+| **NO APTO** | Errores de cálculo, de memoria o de disco, parada automática (por temperatura o WHEA), errores WHEA, algo grave en el Visor de eventos durante las pruebas o un disco con salud mala. |
 
 **Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. Muchas placas devuelven por ACPI un **valor fijo** que no es real (por ejemplo, 27,8 °C o 29,8 °C todo el rato): si la temperatura no cambia ni medio grado con el procesador cargado, WinTaller lo avisa en el registro y la marca como **no fiable** en el resumen. Una vez detectado, lo recuerda mientras siga abierto, también en las pruebas de memoria y disco. La frecuencia se calcula con el contador de rendimiento de Windows.
 
@@ -655,7 +672,7 @@ C:\ProgramData\WinTaller\   (solo SYSTEM y Administradores)
 ### Opciones internas de diagnóstico
 
 ```powershell
-# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM, disco y combinada, y el Visor de eventos)
+# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM, disco y combinada, el Visor de eventos y un informe de ejemplo)
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1 -SelfTest
 
 # Abrir la interfaz, comprobar el diseño y cerrar (para pruebas)

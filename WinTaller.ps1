@@ -6621,6 +6621,417 @@ function Invoke-PruebasComboSelfCheck {
     return $res
 }
 
+# --- Informe de las pruebas -------------------------------------------------
+
+# Estilo común de los informes HTML (el del equipo y el de las pruebas).
+$script:ReportCss = 'body{font-family:"Segoe UI",Arial,sans-serif;color:#222;margin:32px auto;max-width:960px;padding:0 16px}header{border-bottom:3px solid #0078d7;margin-bottom:20px;padding-bottom:10px}h1{margin:0;font-size:24px}.sub{color:#666;font-size:13px}h2{font-size:16px;margin:26px 0 6px;color:#0078d7}table{border-collapse:collapse;width:100%;font-size:13.5px}td{border-bottom:1px solid #e5e5e5;padding:6px 8px;vertical-align:top}td.c{width:32%;color:#555}tr.OK td.v{color:#107c10}tr.WARN td.v{color:#b06000;font-weight:600}tr.BAD td.v{color:#c42b1c;font-weight:700}.res{display:flex;gap:12px;margin:10px 0 4px}.res div{flex:1;border-radius:6px;padding:10px 12px;font-size:13px}.r1{background:#e7f4e7}.r2{background:#fff3e0}.r3{background:#fde7e7}.res b{font-size:20px;display:block}footer{margin-top:28px;color:#888;font-size:12px;border-top:1px solid #ddd;padding-top:8px}@media print{body{margin:0}}'
+
+# Estilos que solo usa el informe de las pruebas.
+$script:PruebasReportCss = '.veredicto{border-radius:8px;padding:14px 18px;margin:14px 0 6px;border:2px solid}.veredicto b{font-size:26px;display:block;letter-spacing:1px}.veredicto ul{margin:6px 0 0;padding-left:20px;font-size:13.5px}.v-OK{background:#e7f4e7;border-color:#107c10;color:#0b5a0b}.v-WARN{background:#fff3e0;border-color:#b06000;color:#7a4300}.v-BAD{background:#fde7e7;border-color:#c42b1c;color:#8a1d12}table.datos th{text-align:left;font-weight:600;color:#555;border-bottom:2px solid #ddd;padding:6px 8px}table.datos td{font-variant-numeric:tabular-nums}.nota{color:#666;font-size:12.5px;margin:6px 0}.grafica{border:1px solid #e5e5e5;border-radius:6px;padding:6px;margin:8px 0}.barra{text-align:right;margin:-6px 0 10px}.barra button{font:inherit;font-size:13px;padding:6px 14px;border:1px solid #0078d7;background:#0078d7;color:#fff;border-radius:4px;cursor:pointer}@media print{.barra{display:none}.veredicto,table,.grafica{break-inside:avoid}}'
+
+# Veredicto global del equipo a partir del resultado de una serie de pruebas.
+#   NO APTO    : errores de cálculo, de memoria o de disco; parada automática
+#                (temperatura o WHEA); errores de hardware WHEA; algo grave en el
+#                Visor de eventos durante las pruebas; disco con salud mala.
+#   CON AVISOS : pruebas detenidas o sin hacer; pantallazos, errores de disco o
+#                reinicios en los días revisados; avisos SMART; temperaturas altas;
+#                errores WHEA corregidos; prueba hecha con batería.
+#   APTO       : nada de lo anterior.
+function Get-PruebasVerdict {
+    param($Result)
+    $graves = New-Object System.Collections.ArrayList
+    $avisos = New-Object System.Collections.ArrayList
+    $notas = New-Object System.Collections.ArrayList
+    $pruebas = @($Result.Tests | Where-Object { $_ })
+    $estres = @($pruebas | Where-Object { $_.Test -ne 'EVENTS' })
+    foreach ($t in $pruebas) {
+        $nombre = [string]$t.Name
+        switch ([string]$t.Result) {
+            'Con errores' {
+                if ($t.Test -eq 'EVENTS') { [void]$graves.Add('Durante las pruebas se han registrado errores graves en el Visor de eventos.') }
+                else { [void]$graves.Add(('{0}: {1:N0} errores detectados.' -f $nombre, [int64]$t.Errors)) }
+            }
+            'Fallo de la prueba' { [void]$graves.Add(('{0}: la prueba no ha podido completarse ({1}).' -f $nombre, $t.StopReason)) }
+            'Detenida' {
+                if ([string]$t.StopReason -like 'Parada automática*') { [void]$graves.Add(('{0}: {1}.' -f $nombre, $t.StopReason)) }
+                else { [void]$avisos.Add(('{0}: detenida antes de terminar ({1}).' -f $nombre, $t.StopReason)) }
+            }
+            'No realizada' { [void]$avisos.Add(('{0}: no se ha realizado.' -f $nombre)) }
+            'Con avisos' {
+                if ($t.Test -eq 'EVENTS' -and $t.Summary) {
+                    foreach ($c in @($t.Summary.Categories)) {
+                        $graveTexto = ''
+                        if ($c.Bad -gt 0) { $graveTexto = (' ({0} grave{1})' -f $c.Bad, $(if ($c.Bad -gt 1) { 's' } else { '' })) }
+                        [void]$avisos.Add(('Visor de eventos (últimos {0} días): {1} × {2}{3}, el último el {4:dd/MM/yyyy}.' -f $t.Days, $c.Count, $c.Name.ToLower(), $graveTexto, $c.Last))
+                    }
+                } else {
+                    [void]$avisos.Add(('{0}: con avisos.' -f $nombre))
+                }
+            }
+        }
+        if ($t.Test -eq 'DISK' -and $null -ne $t.DiskTempMax -and $t.DiskTempMax -ge 60) {
+            [void]$avisos.Add(('El disco ha llegado a {0} °C durante la prueba.' -f $t.DiskTempMax))
+        }
+    }
+    if ([int]$Result.WheaErrors -gt 0) { [void]$graves.Add(('{0} errores de hardware (WHEA) durante las pruebas.' -f [int]$Result.WheaErrors)) }
+    if ([int]$Result.WheaWarnings -gt 0) { [void]$avisos.Add(('{0} errores de hardware corregidos (WHEA) durante las pruebas.' -f [int]$Result.WheaWarnings)) }
+    foreach ($d in @($Result.Smart | Where-Object { $_ })) {
+        if ($d.Health -and [string]$d.Health -ne 'Healthy') { [void]$graves.Add(('Disco {0}: Windows indica que su salud no es correcta ({1}).' -f $d.Name, $d.Health)) }
+        elseif (@($d.Warnings).Count -gt 0) { [void]$avisos.Add(('Disco {0}: {1}.' -f $d.Name, (@($d.Warnings) -join ', '))) }
+    }
+    $temp = $Result.Temperature
+    if ($temp -and $temp.Available -and -not $temp.Constant -and $temp.Max -ge 90) {
+        [void]$avisos.Add(('La CPU ha llegado a {0} °C: revisa la refrigeración y la pasta térmica.' -f $temp.Max))
+    }
+    if ($Result.OnBattery) { [void]$avisos.Add('Las pruebas se han hecho con el portátil funcionando con batería: los resultados pueden no ser representativos.') }
+    if ($estres.Count -eq 0) { [void]$notas.Add('No se ha hecho ninguna prueba de estrés: el veredicto solo tiene en cuenta el Visor de eventos.') }
+    if (-not $temp -or -not $temp.Available) { [void]$notas.Add('Temperatura de CPU no disponible.') }
+    elseif ($temp.Constant) { [void]$notas.Add('La temperatura de CPU que da este equipo es un valor fijo (no real): no se ha tenido en cuenta.') }
+
+    $veredicto = [pscustomobject]@{ Verdict = 'APTO'; Level = 'OK'; Reasons = @(); Warnings = @(@($avisos)); Notes = @(@($notas)) }
+    if ($graves.Count -gt 0) {
+        $veredicto.Verdict = 'NO APTO'; $veredicto.Level = 'BAD'; $veredicto.Reasons = @(@($graves) + @($avisos))
+    } elseif ($avisos.Count -gt 0) {
+        $veredicto.Verdict = 'CON AVISOS'; $veredicto.Level = 'WARN'; $veredicto.Reasons = @($avisos)
+    } else {
+        $veredicto.Reasons = @('Todas las pruebas han terminado sin errores y no hay incidencias en el Visor de eventos.')
+    }
+    return $veredicto
+}
+
+# Gráfica SVG (sin dependencias) de la carga de CPU y, si es fiable, la
+# temperatura. Los números van con punto decimal, como pide SVG.
+function ConvertTo-PruebasSvg {
+    param([object[]]$Samples, [bool]$ShowTemperature = $true, [int]$Width = 900, [int]$Height = 240)
+    $muestras = @($Samples | Where-Object { $_ })
+    if ($muestras.Count -lt 2) { return '' }
+    $ci = [System.Globalization.CultureInfo]::InvariantCulture
+    $izq = 44; $der = 12; $arr = 26; $aba = 30
+    $ancho = $Width - $izq - $der
+    $alto = $Height - $arr - $aba
+    $inicio = [datetime]$muestras[0].Time
+    $total = [math]::Max(1.0, ([datetime]$muestras[$muestras.Count - 1].Time - $inicio).TotalSeconds)
+    # Como mucho 600 puntos por línea.
+    $paso = [math]::Max(1, [math]::Ceiling($muestras.Count / 600))
+    $carga = New-Object System.Text.StringBuilder
+    $temps = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $muestras.Count; $i += $paso) {
+        $m = $muestras[$i]
+        $x = $izq + (([datetime]$m.Time - $inicio).TotalSeconds / $total) * $ancho
+        $yc = $arr + $alto - ([math]::Min(110, [math]::Max(0, [double]$m.CpuPercent)) / 110) * $alto
+        [void]$carga.Append([string]::Format($ci, '{0:0.0},{1:0.0} ', $x, $yc))
+        if ($ShowTemperature -and -not [double]::IsNaN([double]$m.CpuTemp)) {
+            $yt = $arr + $alto - ([math]::Min(110, [math]::Max(0, [double]$m.CpuTemp)) / 110) * $alto
+            [void]$temps.Append([string]::Format($ci, '{0:0.0},{1:0.0} ', $x, $yt))
+        }
+    }
+    $svg = New-Object System.Text.StringBuilder
+    [void]$svg.Append([string]::Format($ci, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {0} {1}" width="100%" role="img" aria-label="Carga de CPU y temperatura durante las pruebas" font-family="Segoe UI,Arial,sans-serif" font-size="11">', $Width, $Height))
+    foreach ($v in @(0, 20, 40, 60, 80, 100)) {
+        $y = $arr + $alto - ($v / 110) * $alto
+        [void]$svg.Append([string]::Format($ci, '<line x1="{0}" y1="{1:0.0}" x2="{2}" y2="{1:0.0}" stroke="#e5e5e5"/><text x="{3}" y="{4:0.0}" text-anchor="end" fill="#777">{5}</text>', $izq, $y, ($izq + $ancho), ($izq - 6), ($y + 4), $v))
+    }
+    $minutos = $total / 60
+    $marca = [math]::Max(1, [math]::Ceiling($minutos / 8))
+    for ($t = 0; $t -le $minutos; $t += $marca) {
+        $x = $izq + ($t * 60 / $total) * $ancho
+        [void]$svg.Append([string]::Format($ci, '<text x="{0:0.0}" y="{1}" text-anchor="middle" fill="#777">{2} min</text>', $x, ($Height - 10), $t))
+    }
+    [void]$svg.Append([string]::Format($ci, '<polyline fill="none" stroke="#0078d7" stroke-width="1.6" points="{0}"/>', $carga.ToString().Trim()))
+    $leyenda = '<rect x="{0}" y="6" width="12" height="3" fill="#0078d7"/><text x="{1}" y="11" fill="#333">Carga de CPU (%)</text>'
+    [void]$svg.Append([string]::Format($ci, $leyenda, $izq, ($izq + 16)))
+    if ($temps.Length -gt 0) {
+        [void]$svg.Append([string]::Format($ci, '<polyline fill="none" stroke="#c42b1c" stroke-width="1.6" points="{0}"/>', $temps.ToString().Trim()))
+        [void]$svg.Append([string]::Format($ci, '<rect x="{0}" y="6" width="12" height="3" fill="#c42b1c"/><text x="{1}" y="11" fill="#333">Temperatura de CPU (°C)</text>', ($izq + 140), ($izq + 156)))
+    }
+    [void]$svg.Append('</svg>')
+    return $svg.ToString()
+}
+
+# Datos del equipo para el informe (no toca la interfaz).
+function Get-PruebasEquipmentInfo {
+    $eq = [ordered]@{ Name = $env:COMPUTERNAME; Model = ''; Board = ''; Serial = ''; Cpu = ''; Ram = ''; Gpu = @(); Windows = '' }
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $eq.Model = (('{0} {1}' -f $cs.Manufacturer, $cs.Model).Trim())
+    } catch { }
+    try {
+        $placa = Get-CimInstance Win32_BaseBoard -ErrorAction Stop | Select-Object -First 1
+        $eq.Board = (('{0} {1}' -f $placa.Manufacturer, $placa.Product).Trim())
+    } catch { }
+    try { $eq.Serial = ([string](Get-CimInstance Win32_BIOS -ErrorAction Stop).SerialNumber).Trim() } catch { }
+    try {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        $eq.Cpu = ('{0} ({1} núcleos, {2} hilos)' -f ([string]$cpu.Name).Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
+    } catch { }
+    try {
+        $modulos = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop)
+        $totalGB = [math]::Round((($modulos | Measure-Object -Property Capacity -Sum).Sum) / 1GB, 0)
+        $detalle = ($modulos | ForEach-Object { '{0} GB{1}' -f [math]::Round($_.Capacity / 1GB), $(if ($_.Speed) { ' ' + $_.Speed + ' MHz' } else { '' }) }) -join ' + '
+        $eq.Ram = ('{0} GB ({1})' -f $totalGB, $detalle)
+    } catch { }
+    try { $eq.Gpu = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Name } | ForEach-Object { [string]$_.Name }) } catch { }
+    try {
+        $so = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $eq.Windows = ('{0} (compilación {1})' -f $so.Caption, $so.BuildNumber)
+    } catch { }
+    return [pscustomobject]$eq
+}
+
+# Genera el informe HTML de las pruebas.
+# No toca la interfaz: se ejecuta en segundo plano (ver New-PruebasReport).
+function Build-PruebasReport {
+    param($Result, [string]$Folder = '', $Equipment = $null)
+    if (-not $Result) { throw 'no hay resultados de pruebas' }
+    if (-not $Equipment) { $Equipment = Get-PruebasEquipmentInfo }
+    $discos = @($Result.Smart | Where-Object { $_ })
+    if ($discos.Count -eq 0 -and (Get-Command Get-DiskHealthInfo -ErrorAction SilentlyContinue)) {
+        try { $discos = @(Get-DiskHealthInfo) } catch { $discos = @() }
+    }
+    $veredicto = Get-PruebasVerdict ([pscustomobject]@{
+        Tests = $Result.Tests; WheaErrors = $Result.WheaErrors; WheaWarnings = $Result.WheaWarnings
+        Smart = $discos; Temperature = $Result.Temperature; OnBattery = $Result.OnBattery
+    })
+    $marca = [string]$script:ReportBrand
+    if (-not $marca) { $marca = 'WinTaller' }
+    $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $fecha = Get-Date
+    $nombreEquipo = [string]$Equipment.Name
+    $pruebas = @($Result.Tests | Where-Object { $_ })
+    $temp = $Result.Temperature
+
+    $html = New-Object System.Text.StringBuilder
+    function Add-Html { param([string]$Text) [void]$html.AppendLine($Text) }
+    function Add-Fila { param($Campo, $Valor, $Nivel = '') Add-Html ('<tr class="{0}"><td class="c">{1}</td><td class="v">{2}</td></tr>' -f $Nivel, (& $h $Campo), (& $h $Valor)) }
+
+    Add-Html '<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+    Add-Html ('<title>Informe de pruebas del equipo {0}</title>' -f (& $h $nombreEquipo))
+    Add-Html ('<style>{0}{1}</style></head><body>' -f $script:ReportCss, $script:PruebasReportCss)
+    Add-Html ('<header><h1>Informe de pruebas del equipo {0}</h1><div class="sub">{1} · Pruebas del {2:dd/MM/yyyy HH:mm} al {3:HH:mm} · Informe generado el {4:dd/MM/yyyy} a las {4:HH:mm}</div></header>' -f (& $h $nombreEquipo), (& $h $marca), $Result.Started, $Result.Ended, $fecha)
+    Add-Html '<div class="barra"><button type="button" onclick="window.print()">Imprimir o guardar como PDF</button></div>'
+
+    # Veredicto
+    Add-Html ('<div class="veredicto v-{0}"><b>{1}</b><ul>' -f $veredicto.Level, (& $h $veredicto.Verdict))
+    foreach ($r in @($veredicto.Reasons)) { Add-Html ('<li>{0}</li>' -f (& $h $r)) }
+    Add-Html '</ul></div>'
+    foreach ($n in @($veredicto.Notes)) { Add-Html ('<p class="nota">{0}</p>' -f (& $h $n)) }
+
+    # Equipo
+    Add-Html '<h2>Equipo</h2><table>'
+    Add-Fila 'Nombre del equipo' $nombreEquipo
+    if ($Equipment.Model) { Add-Fila 'Fabricante y modelo' $Equipment.Model }
+    if ($Equipment.Board) { Add-Fila 'Placa base' $Equipment.Board }
+    if ($Equipment.Serial) { Add-Fila 'Número de serie' $Equipment.Serial }
+    if ($Equipment.Cpu) { Add-Fila 'Procesador' $Equipment.Cpu }
+    if ($Equipment.Ram) { Add-Fila 'Memoria RAM' $Equipment.Ram }
+    foreach ($g in @($Equipment.Gpu)) { Add-Fila 'Gráfica' $g }
+    foreach ($d in $discos) { Add-Fila 'Disco' ('{0} · {1} GB · {2} {3}' -f $d.Name, $d.SizeGB, $d.Media, $d.Bus) }
+    if ($Equipment.Windows) { Add-Fila 'Windows' $Equipment.Windows }
+    Add-Html '</table>'
+
+    # Resumen
+    $nOk = @($pruebas | Where-Object { $_.Result -eq 'Correcta' }).Count
+    $nWarn = @($pruebas | Where-Object { $_.Result -eq 'Con avisos' -or $_.Result -eq 'Detenida' -or $_.Result -eq 'No realizada' }).Count
+    $nBad = @($pruebas | Where-Object { $_.Result -eq 'Con errores' -or $_.Result -eq 'Fallo de la prueba' }).Count
+    Add-Html '<h2>Resumen de las pruebas</h2>'
+    Add-Html ('<div class="res"><div class="r1"><b>{0}</b>correctas</div><div class="r2"><b>{1}</b>con avisos, detenidas o sin hacer</div><div class="r3"><b>{2}</b>con errores</div></div>' -f $nOk, $nWarn, $nBad)
+    Add-Html '<table class="datos"><tr><th>Prueba</th><th>Resultado</th><th>Duración</th><th>Errores</th><th>Medidas</th></tr>'
+    foreach ($t in $pruebas) {
+        $nivel = 'OK'
+        if ($t.Result -eq 'Con errores' -or $t.Result -eq 'Fallo de la prueba') { $nivel = 'BAD' }
+        elseif ($t.Result -ne 'Correcta') { $nivel = 'WARN' }
+        $medidas = ''
+        switch ([string]$t.Test) {
+            'CPU' { $medidas = ('modo {0} · {1} hilos · {2:N0} cálculos verificados' -f $t.Mode, $t.Threads, [int64]$t.Iterations) }
+            'RAM' { $medidas = ('{0:N1} GB · {1:N1} GB verificados · {2} ciclos de 8 patrones' -f ([double]$t.RequestedMB / 1024), [double]$t.VerifiedGB, $t.Cycles) }
+            'COMBO' { $medidas = ('CPU {0} + {1:N1} GB de RAM · {2:N0} cálculos y {3:N1} GB verificados' -f $t.Mode, ([double]$t.RequestedMB / 1024), [int64]$t.Iterations, [double]$t.VerifiedGB) }
+            'DISK' {
+                $lect = @($t.Phases | Where-Object { $_.Name -eq 'Lectura secuencial' }) | Select-Object -First 1
+                $escr = @($t.Phases | Where-Object { $_.Name -eq 'Escritura secuencial' }) | Select-Object -First 1
+                $partes = @(('unidad {0}:' -f $t.Drive))
+                if ($lect) { $partes += ('lectura {0:N0} MB/s' -f $lect.MBps) }
+                if ($escr) { $partes += ('escritura {0:N0} MB/s' -f $escr.MBps) }
+                $medidas = $partes -join ' · '
+            }
+            'EVENTS' { if ($t.Summary) { $medidas = ('{0} eventos en {1} días · {2} durante las pruebas' -f $t.Summary.Total, $t.Days, $t.Summary.During) } }
+        }
+        if ($t.Result -eq 'Detenida' -or $t.Result -eq 'Fallo de la prueba' -or $t.Result -eq 'No realizada') {
+            if ($t.StopReason) { $medidas = ($medidas + ' · ' + $t.StopReason).Trim(' ', '·') }
+        }
+        $duracion = '-'
+        if ($t.Seconds) { $duracion = ([TimeSpan]::FromSeconds([double]$t.Seconds)).ToString('hh\:mm\:ss') }
+        Add-Html ('<tr class="{0}"><td>{1}</td><td class="v">{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>' -f $nivel, (& $h $t.Name), (& $h $t.Result), $duracion, [int64]$t.Errors, (& $h $medidas))
+    }
+    Add-Html '</table>'
+
+    # Detalle por prueba
+    foreach ($t in @($pruebas | Where-Object { $_.Result -ne 'No realizada' })) {
+        switch ([string]$t.Test) {
+            'CPU' {
+                Add-Html '<h2>Procesador (CPU)</h2><table>'
+                Add-Fila 'Modo e hilos' ('{0} · {1} hilos' -f $t.Mode, $t.Threads)
+                Add-Fila 'Cálculos' $t.Kernels
+                Add-Fila 'Cálculos verificados' ('{0:N0}' -f [int64]$t.Iterations)
+                Add-Fila 'Errores de cálculo' ('{0:N0}' -f [int64]$t.Errors) $(if ($t.Errors -gt 0) { 'BAD' } else { 'OK' })
+                Add-Html '</table><p class="nota">Cada cálculo se compara con un resultado de referencia: un solo error indica que el procesador no es estable (temperatura, alimentación, overclock o ajustes de BIOS).</p>'
+            }
+            'RAM' {
+                Add-Html '<h2>Memoria RAM</h2><table>'
+                Add-Fila 'Memoria probada' ('{0:N1} GB' -f ([double]$t.RequestedMB / 1024))
+                Add-Fila 'Memoria verificada' ('{0:N1} GB en {1} ciclos completos' -f [double]$t.VerifiedGB, $t.Cycles)
+                Add-Fila 'Patrones' (@($t.Patterns) -join ', ')
+                Add-Fila 'Errores de memoria' ('{0:N0}' -f [int64]$t.Errors) $(if ($t.Errors -gt 0) { 'BAD' } else { 'OK' })
+                if ($t.Note) { Add-Fila 'Nota' $t.Note 'WARN' }
+                Add-Html '</table><p class="nota">Desde Windows solo se puede probar la memoria que el sistema deja libre: esta prueba no sustituye a una prueba de memoria desde el arranque, fuera de Windows.</p>'
+            }
+            'COMBO' {
+                Add-Html '<h2>Prueba combinada (CPU + RAM)</h2><table>'
+                Add-Fila 'Carga' ('procesador en modo {0} ({1} hilos) y {2:N1} GB de memoria a la vez' -f $t.Mode, $t.Threads, ([double]$t.RequestedMB / 1024))
+                Add-Fila 'Verificado' ('{0:N0} cálculos y {1:N1} GB de memoria' -f [int64]$t.Iterations, [double]$t.VerifiedGB)
+                Add-Fila 'Errores' ('{0:N0} de CPU y {1:N0} de RAM' -f [int64]$t.CpuErrors, [int64]$t.RamErrors) $(if ($t.Errors -gt 0) { 'BAD' } else { 'OK' })
+                Add-Html '</table><p class="nota">Es la prueba que más carga la fuente de alimentación y la refrigeración.</p>'
+            }
+            'DISK' {
+                Add-Html ('<h2>Disco {0}:</h2>' -f (& $h $t.Drive))
+                Add-Html '<table class="datos"><tr><th>Fase</th><th>MB/s</th><th>IOPS</th></tr>'
+                foreach ($f in @($t.Phases)) {
+                    $iops = '-'
+                    if ($f.Random) { $iops = ('{0:N0}' -f $f.Iops) }
+                    $nombreFase = [string]$f.Name
+                    if (-not $f.Completed) { $nombreFase += ' (incompleta)' }
+                    Add-Html ('<tr><td>{0}</td><td>{1:N1}</td><td>{2}</td></tr>' -f (& $h $nombreFase), $f.MBps, $iops)
+                }
+                Add-Html '</table><table>'
+                Add-Fila 'Archivo de prueba' ('{0} GB, sin caché de Windows, borrado al terminar' -f $t.FileGB)
+                if ($null -ne $t.DiskTempMax) { Add-Fila 'Temperatura máxima del disco' ('{0} °C' -f $t.DiskTempMax) $(if ($t.DiskTempMax -ge 60) { 'WARN' } else { 'OK' }) }
+                Add-Fila 'Errores de disco' ('{0:N0}' -f [int64]$t.Errors) $(if ($t.Errors -gt 0) { 'BAD' } else { 'OK' })
+                Add-Html '</table><p class="nota">Cada dato leído se compara con lo escrito. Las velocidades son las de un uso real (un bloque detrás de otro, comprobando cada uno) y pueden ser más bajas que las que anuncia el fabricante, que se miden con muchas peticiones a la vez.</p>'
+            }
+            'EVENTS' {
+                Add-Html ('<h2>Estabilidad del sistema (Visor de eventos)</h2><p class="nota">Desde el {0:dd/MM/yyyy HH:mm} ({1} días antes de las pruebas) hasta el final de las pruebas.</p>' -f $t.Since, $t.Days)
+                $eventos = @($t.Events | Where-Object { $_ })
+                if ($eventos.Count -eq 0) {
+                    Add-Html '<table>'
+                    Add-Fila 'Incidencias' 'Ninguna: sin errores de hardware, pantallazos azules, reinicios inesperados ni errores de disco.' 'OK'
+                    Add-Html '</table>'
+                } else {
+                    Add-Html '<table class="datos"><tr><th>Fecha</th><th>Tipo</th><th>Detalle</th></tr>'
+                    foreach ($e in @($eventos | Select-Object -First 25)) {
+                        $nivelE = 'WARN'
+                        if ($e.Severity -eq 'BAD') { $nivelE = 'BAD' }
+                        $durante = ''
+                        if ($e.Time -ge $Result.Started) { $durante = ' (durante las pruebas)' }
+                        Add-Html ('<tr class="{0}"><td>{1:dd/MM/yyyy HH:mm}</td><td class="v">{2}{3}</td><td>{4}</td></tr>' -f $nivelE, $e.Time, (& $h $e.Category), $durante, (& $h ('{0} (id {1}) {2}' -f $e.Provider, $e.Id, $e.Detail)))
+                    }
+                    Add-Html '</table>'
+                    if ($eventos.Count -gt 25) { Add-Html ('<p class="nota">Y {0} eventos más.</p>' -f ($eventos.Count - 25)) }
+                }
+            }
+        }
+    }
+
+    # Temperaturas y gráfica
+    Add-Html '<h2>Temperaturas y carga</h2><table>'
+    if ($temp -and $temp.Available -and -not $temp.Constant) {
+        Add-Fila 'Temperatura de CPU' ('mínima {0} °C · media {1} °C · máxima {2} °C' -f $temp.Min, $temp.Avg, $temp.Max) $(if ($temp.Max -ge 90) { 'WARN' } else { 'OK' })
+        Add-Fila 'Origen' ('{0} (sin drivers adicionales; dato orientativo)' -f $Result.TempSource)
+    } elseif ($temp -and $temp.Constant) {
+        Add-Fila 'Temperatura de CPU' ('no disponible: el equipo da un valor fijo ({0} °C) que no es real' -f $temp.Max)
+    } else {
+        Add-Fila 'Temperatura de CPU' 'Temperatura de CPU no disponible'
+    }
+    $tempsDisco = @($pruebas | Where-Object { $_.Test -eq 'DISK' -and $null -ne $_.DiskTempMax } | ForEach-Object { $_.DiskTempMax })
+    if ($tempsDisco.Count -gt 0) { Add-Fila 'Temperatura máxima del disco' ('{0} °C' -f ($tempsDisco | Measure-Object -Maximum).Maximum) }
+    if ($temp -and $null -ne $temp.CpuAvg) { Add-Fila 'Carga de CPU' ('media {0} % · máxima {1} %' -f $temp.CpuAvg, $temp.CpuMax) }
+    Add-Html '</table>'
+    $svg = ConvertTo-PruebasSvg $Result.Samples -ShowTemperature ([bool]($temp -and $temp.Available -and -not $temp.Constant))
+    if ($svg) { Add-Html ('<div class="grafica">{0}</div>' -f $svg) }
+
+    # SMART
+    if ($discos.Count -gt 0) {
+        Add-Html '<h2>Estado de los discos (SMART)</h2><table>'
+        foreach ($d in $discos) {
+            $texto = ('salud: {0}' -f $(if ($d.Health -eq 'Healthy') { 'correcta' } elseif ($d.Health) { $d.Health } else { 'desconocida' }))
+            if ($d.Temperature) { $texto += (' · {0} °C' -f $d.Temperature) }
+            if ($null -ne $d.Wear) { $texto += (' · desgaste {0} %' -f $d.Wear) }
+            if ($d.Hours) { $texto += (' · {0:N0} h encendido' -f $d.Hours) }
+            if ($null -ne $d.ReadErrors) { $texto += (' · errores de lectura sin corregir: {0}' -f $d.ReadErrors) }
+            if ($null -ne $d.WriteErrors) { $texto += (' · de escritura: {0}' -f $d.WriteErrors) }
+            $nivelD = 'OK'
+            if (@($d.Warnings).Count -gt 0) { $nivelD = 'WARN'; $texto += (' · ' + (@($d.Warnings) -join ', ')) }
+            if ($d.Health -and $d.Health -ne 'Healthy') { $nivelD = 'BAD' }
+            Add-Fila $d.Name $texto $nivelD
+        }
+        Add-Html '</table>'
+        if (@($discos | Where-Object { $_.HasCounters }).Count -eq 0) { Add-Html '<p class="nota">Las horas, el desgaste y los errores solo se pueden leer abriendo WinTaller como administrador.</p>' }
+    }
+
+    # WHEA en directo
+    if ([int]$Result.WheaErrors -gt 0 -or [int]$Result.WheaWarnings -gt 0) {
+        Add-Html '<h2>Errores de hardware durante las pruebas (WHEA)</h2><table>'
+        foreach ($w in @($Result.WheaDetails)) { Add-Fila 'WHEA' $w $(if ($w -like '*WHEA error*') { 'BAD' } else { 'WARN' }) }
+        Add-Html '</table>'
+    }
+
+    Add-Html ('<footer>Informe generado por {0} {1} · desarrollado por Sylred Computers. Las pruebas solo cargan el equipo y comprueban los resultados: no se ha modificado nada de su configuración. Contiene datos del equipo: trátalo como confidencial y compártelo solo con quien lo necesite.</footer></body></html>' -f (& $h $script:AppName), $script:AppVersion)
+
+    if (-not $Folder) { $Folder = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WinTaller\Informes' }
+    [void](New-Item -ItemType Directory -Path $Folder -Force -ErrorAction Stop)
+    $nombreSeguro = ($nombreEquipo -replace '[^A-Za-z0-9_-]', '_')
+    $base = Join-Path $Folder ('Pruebas-{0}-{1:yyyyMMdd-HHmm}' -f $nombreSeguro, $fecha)
+    $archivo = $base + '.html'
+    [System.IO.File]::WriteAllText($archivo, $html.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+    return [pscustomobject]@{ File = $archivo; Verdict = $veredicto.Verdict; Level = $veredicto.Level; Reasons = @($veredicto.Reasons) }
+}
+
+# Autocomprobación del informe (-SelfTest): veredictos con resultados de ejemplo
+# e informe HTML en TEMP (se borra al terminar).
+function Invoke-PruebasReportSelfCheck {
+    $res = [pscustomobject]@{ Ok = $false; Verdicts = ''; HtmlKB = 0; SvgOk = $false; Problems = @() }
+    $problemas = New-Object System.Collections.ArrayList
+    $ahora = Get-Date
+    $muestras = @(0..119 | ForEach-Object { [pscustomobject]@{ Time = $ahora.AddSeconds($_); CpuPercent = [double](50 + ($_ % 50)); CpuMhz = [double]::NaN; CpuTemp = [double](45 + ($_ % 20)); RamUsedMB = 4096 } })
+    $tempOk = Get-PruebasTemperatureSummary $muestras
+    $cpuOk = [pscustomobject]@{ Test = 'CPU'; Name = 'Procesador'; Result = 'Correcta'; Errors = 0; Seconds = 120; Mode = 'Normal'; Threads = 4; Kernels = 'coma flotante, enteros'; Iterations = 1000; StopReason = '' }
+    $eventosAviso = [pscustomobject]@{ Test = 'EVENTS'; Name = 'Estabilidad del sistema'; Result = 'Con avisos'; Errors = 0; Seconds = 3; Days = 30; Since = $ahora.AddDays(-30)
+        Events = @([pscustomobject]@{ Time = $ahora.AddDays(-5); Category = 'Pantallazo azul'; Provider = 'BugCheck'; Id = 1001; Severity = 'BAD'; Detail = 'código 0x0000003B' })
+        Summary = (Get-PruebasStabilitySummary @([pscustomobject]@{ Time = $ahora.AddDays(-5); Category = 'Pantallazo azul'; Severity = 'BAD' }) -RunStart $ahora); StopReason = '' }
+    $base = @{ WheaErrors = 0; WheaWarnings = 0; Smart = @(); Temperature = $tempOk; OnBattery = $false }
+    $vApto = Get-PruebasVerdict ([pscustomobject](@{ Tests = @($cpuOk) } + $base))
+    $vAvisos = Get-PruebasVerdict ([pscustomobject](@{ Tests = @($cpuOk, $eventosAviso) } + $base))
+    $cpuMal = [pscustomobject]@{ Test = 'CPU'; Name = 'Procesador'; Result = 'Con errores'; Errors = 3; Seconds = 120; StopReason = '' }
+    $vNo = Get-PruebasVerdict ([pscustomobject](@{ Tests = @($cpuMal) } + $base))
+    $cpuCalor = [pscustomobject]@{ Test = 'CPU'; Name = 'Procesador'; Result = 'Detenida'; Errors = 0; Seconds = 60; StopReason = 'Parada automática: temperatura de la CPU de 96 °C (límite 95 °C)' }
+    $vCalor = Get-PruebasVerdict ([pscustomobject](@{ Tests = @($cpuCalor) } + $base))
+    $res.Verdicts = ('{0} / {1} / {2} / {3}' -f $vApto.Verdict, $vAvisos.Verdict, $vNo.Verdict, $vCalor.Verdict)
+    if ($vApto.Verdict -ne 'APTO' -or $vAvisos.Verdict -ne 'CON AVISOS' -or $vNo.Verdict -ne 'NO APTO' -or $vCalor.Verdict -ne 'NO APTO') {
+        [void]$problemas.Add('los veredictos de ejemplo no son los esperados: ' + $res.Verdicts)
+    }
+    $svg = ConvertTo-PruebasSvg $muestras -ShowTemperature $true
+    $res.SvgOk = ($svg -like '<svg*' -and $svg -like '*</svg>' -and $svg -notmatch 'points="[^"]*\d,\d+,\d')
+    if (-not $res.SvgOk) { [void]$problemas.Add('la gráfica SVG no es válida') }
+    $carpeta = Join-Path ([System.IO.Path]::GetTempPath()) ('WinTaller-informe-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        $resultado = [pscustomobject]@{
+            Started = $ahora; Ended = $ahora.AddMinutes(2); Tests = @($cpuOk, $eventosAviso); TempLimit = 95
+            TempSource = 'zona térmica ACPI (orientativa)'; FrequencySource = 'contador'; OnBattery = $false
+            Samples = $muestras; Temperature = $tempOk; Smart = @(); WheaErrors = 0; WheaWarnings = 0; WheaDetails = @(); WheaStatus = 'vigilando'
+        }
+        $equipo = [pscustomobject]@{ Name = 'PRUEBA'; Model = 'Modelo <script> & "comillas"'; Board = ''; Serial = ''; Cpu = 'CPU'; Ram = '8 GB'; Gpu = @(); Windows = 'Windows' }
+        $inf = Build-PruebasReport -Result $resultado -Folder $carpeta -Equipment $equipo
+        $texto = [System.IO.File]::ReadAllText($inf.File)
+        $res.HtmlKB = [math]::Round((Get-Item -LiteralPath $inf.File).Length / 1KB, 1)
+        if ($texto -notlike '*CON AVISOS*' -or $texto -notlike '*<svg*' -or $texto -like '*<script>*' -or $texto -notlike '*Sylred Computers*') { [void]$problemas.Add('el HTML no tiene el contenido esperado (o no escapa el texto)') }
+    } catch {
+        [void]$problemas.Add('excepción al crear el informe: ' + $_.Exception.Message)
+    } finally {
+        if (Test-Path -LiteralPath $carpeta) { Remove-Item -LiteralPath $carpeta -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $res.Problems = @($problemas)
+    $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
 
 if ($SelfTest) {
     $snap = @(Get-ServiceSnapshot)
@@ -6781,6 +7192,16 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Prueba combinada y perfiles: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: informe para el cliente ---'
+    $autoInforme = Invoke-PruebasReportSelfCheck
+    Write-Host ('Veredictos de ejemplo (apto / con avisos / errores / parada por calor): {0}' -f $autoInforme.Verdicts)
+    Write-Host ('Informe de ejemplo: HTML {0} KB | gráfica SVG correcta: {1}' -f $autoInforme.HtmlKB, $autoInforme.SvgOk)
+    if (-not $autoInforme.Ok) {
+        foreach ($p in @($autoInforme.Problems)) { Write-Host ('ERROR (Pruebas informe): {0}' -f $p) }
+        exit 1
+    }
+    Write-Host 'Informe de pruebas: autocomprobación correcta.'
     exit 0
 }
 
@@ -11177,7 +11598,7 @@ function Build-EquipoReport {
         $html = New-Object System.Text.StringBuilder
         [void]$html.AppendLine('<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">')
         [void]$html.AppendLine(('<title>Informe del equipo {0}</title>' -f (ConvertTo-HtmlText $nombreEquipo)))
-        [void]$html.AppendLine('<style>body{font-family:"Segoe UI",Arial,sans-serif;color:#222;margin:32px auto;max-width:960px;padding:0 16px}header{border-bottom:3px solid #0078d7;margin-bottom:20px;padding-bottom:10px}h1{margin:0;font-size:24px}.sub{color:#666;font-size:13px}h2{font-size:16px;margin:26px 0 6px;color:#0078d7}table{border-collapse:collapse;width:100%;font-size:13.5px}td{border-bottom:1px solid #e5e5e5;padding:6px 8px;vertical-align:top}td.c{width:32%;color:#555}tr.OK td.v{color:#107c10}tr.WARN td.v{color:#b06000;font-weight:600}tr.BAD td.v{color:#c42b1c;font-weight:700}.res{display:flex;gap:12px;margin:10px 0 4px}.res div{flex:1;border-radius:6px;padding:10px 12px;font-size:13px}.r1{background:#e7f4e7}.r2{background:#fff3e0}.r3{background:#fde7e7}.res b{font-size:20px;display:block}footer{margin-top:28px;color:#888;font-size:12px;border-top:1px solid #ddd;padding-top:8px}@media print{body{margin:0}}</style></head><body>')
+        [void]$html.AppendLine(('<style>{0}</style></head><body>' -f $script:ReportCss))
         [void]$html.AppendLine(('<header><h1>Informe del equipo {0}</h1><div class="sub">{1} · Generado el {2:dd/MM/yyyy} a las {2:HH:mm}</div></header>' -f (ConvertTo-HtmlText $nombreEquipo), (ConvertTo-HtmlText $script:ReportBrand), $fecha))
         $nOk = @($filas | Where-Object { $_.N -eq 'OK' }).Count
         $nWarn = @($filas | Where-Object { $_.N -eq 'WARN' }).Count
@@ -18877,6 +19298,14 @@ $prButtons.Controls.Add($script:btnPrStop)
 $prTip = New-Object System.Windows.Forms.ToolTip
 $prTip.SetToolTip($script:btnPrStart, 'Pide confirmación y empieza la prueba con la configuración de la izquierda.')
 $prTip.SetToolTip($script:btnPrStop, 'Detiene la prueba en el momento y libera los hilos y la memoria.')
+$script:btnPrOpen = New-ActionButton 'Abrir informe'
+$script:btnPrOpen.Enabled = $false
+$prButtons.Controls.Add($script:btnPrOpen)
+$script:btnPrPrint = New-ActionButton 'Imprimir / PDF'
+$script:btnPrPrint.Enabled = $false
+$prButtons.Controls.Add($script:btnPrPrint)
+$prTip.SetToolTip($script:btnPrOpen, 'Abre en el navegador el informe de las últimas pruebas (se crea solo al terminar, en Documentos\WinTaller\Informes).')
+$prTip.SetToolTip($script:btnPrPrint, 'Abre el informe para imprimirlo o guardarlo como PDF desde el navegador.')
 
 $script:prSplit = New-Object System.Windows.Forms.SplitContainer
 $script:prSplit.Dock = 'Fill'
@@ -19532,6 +19961,9 @@ function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
+    $hayInforme = (-not $Running) -and $script:prLastReport -and (Test-Path -LiteralPath $script:prLastReport)
+    $script:btnPrOpen.Enabled = [bool]$hayInforme
+    $script:btnPrPrint.Enabled = [bool]$hayInforme
     foreach ($c in @($script:chkPrCpu, $script:cmbPrModo, $script:numPrMinutos, $script:numPrTempMax, $script:chkPrRam, $script:numPrRamMinutos, $script:numPrRamPct, $script:chkPrDisk, $script:cmbPrDisk, $script:numPrDiskGB, $script:numPrDiskTemp, $script:chkPrEvents, $script:numPrEventDays, $script:chkPrCombo, $script:numPrComboMinutos, $script:cmbPrProfile)) {
         $c.Enabled = -not $Running
     }
@@ -19981,7 +20413,7 @@ function Step-PruebasRun {
         if ($script:prChart -and $s.State -eq 'En marcha') {
             $xr = [math]::Round($x)
             [void]$script:prChart.Series['carga'].Points.AddXY($xr, [math]::Round($m.CpuPercent, 1))
-            if (-not [double]::IsNaN($m.CpuTemp)) { [void]$script:prChart.Series['temp'].Points.AddXY($xr, $m.CpuTemp) }
+            if (-not [double]::IsNaN($m.CpuTemp) -and -not $run.TempFixedWarned) { [void]$script:prChart.Series['temp'].Points.AddXY($xr, $m.CpuTemp) }
         }
     }
 
@@ -20009,6 +20441,7 @@ function Step-PruebasRun {
         if ($resumenVivo.Constant) {
             $run.TempFixedWarned = $true
             $script:prTempFixed = $true
+            if ($script:prChart) { $script:prChart.Series['temp'].Points.Clear() }
             Add-TabLog $script:prLog ('La temperatura de la CPU no cambia ({0} °C) aunque el procesador está trabajando: este equipo da un valor fijo por ACPI que no es real. No se tendrá en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' -f $resumenVivo.Max) 'WARN'
         }
     }
@@ -20168,6 +20601,57 @@ function Complete-PruebasRun {
     $script:lblPrEstado.Text = ('Últimas pruebas: {0} · {1}' -f $texto, (Get-Date).ToString('HH:mm'))
     $script:prProgress.Value = 1000
     Set-PruebasValue 'Restante' '00:00'
+    New-PruebasReport
+}
+
+# Crea el informe HTML de las últimas pruebas, en segundo plano.
+$script:prLastReport = $null
+$script:prReportBusy = $false
+function New-PruebasReport {
+    if (-not $script:prLastResult -or $script:prReportBusy) { return }
+    $script:prReportBusy = $true
+    $script:statusLabel.Text = 'Creando el informe de las pruebas...'
+    Add-TabLog $script:prLog 'Creando el informe (datos del equipo, resultados, temperaturas, discos y eventos)...'
+    try {
+        Start-BackgroundCall -Name 'Informe de pruebas' -Functions @('Build-PruebasReport') `
+            -Variables @{ prResultado = $script:prLastResult } `
+            -Command 'Build-PruebasReport -Result $prResultado' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasReport $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasReport $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasReport {
+    param($Result, [string]$ErrorMessage)
+    $script:prReportBusy = $false
+    $script:statusLabel.Text = 'Listo'
+    if (-not $Result -or -not $Result.File) {
+        Add-TabLog $script:prLog ('No se pudo crear el informe: {0}' -f $ErrorMessage) 'ERROR'
+        Write-Diag ('Pruebas: informe no creado: ' + $ErrorMessage)
+        Set-PruebasControlState -Running ([bool]$script:prRun)
+        return
+    }
+    $script:prLastReport = [string]$Result.File
+    $nivel = 'OK'
+    if ($Result.Level -eq 'BAD') { $nivel = 'ERROR' } elseif ($Result.Level -eq 'WARN') { $nivel = 'WARN' }
+    Add-TabLog $script:prLog ('VEREDICTO: {0}' -f $Result.Verdict) $nivel
+    foreach ($motivo in @($Result.Reasons | Select-Object -First 8)) { Add-TabLog $script:prLog ('  {0}' -f $motivo) $nivel }
+    Add-TabLog $script:prLog ('Informe creado: {0}. Usa «Abrir informe» o «Imprimir / PDF».' -f $Result.File) 'OK'
+    $script:lblPrEstado.Text = ('{0} · {1}' -f $script:lblPrEstado.Text, $Result.Verdict)
+    Set-PruebasControlState -Running ([bool]$script:prRun)
+}
+
+function Open-PruebasReport {
+    param([switch]$Print)
+    if (-not $script:prLastReport -or -not (Test-Path -LiteralPath $script:prLastReport)) {
+        [void][System.Windows.Forms.MessageBox]::Show('Todavía no hay ningún informe de pruebas.', "$script:AppName - pruebas", 'OK', 'Information')
+        return
+    }
+    Open-AsDesktopUser $script:prLastReport
+    if ($Print) {
+        [void][System.Windows.Forms.MessageBox]::Show("Se ha abierto el informe en el navegador.`n`nPulsa el botón «Imprimir o guardar como PDF» de arriba a la derecha del informe (o Ctrl+P).`nPara un PDF, elige «Guardar como PDF» o «Microsoft Print to PDF» como impresora.", "$script:AppName - imprimir informe", 'OK', 'Information')
+    }
 }
 
 # Al cerrar la ventana: detiene la prueba y espera a que terminen los hilos.
@@ -20198,6 +20682,8 @@ $script:btnPrStart.add_Click({
     }
 })
 $script:btnPrStop.add_Click({ Stop-PruebasRun })
+$script:btnPrOpen.add_Click({ Open-PruebasReport })
+$script:btnPrPrint.add_Click({ Open-PruebasReport -Print })
 $script:prTimer.add_Tick({
     try { Step-PruebasRun } catch {
         Write-Diag ('ERROR en Step-PruebasRun: ' + $_.Exception.ToString())
