@@ -42,7 +42,7 @@ Desde la versión 2.0 hay **4 pestañas principales**, cada una con sus subpesta
 2. Haz doble clic en **`Iniciar.bat`**.
 3. Acepta el aviso de **Control de cuentas de usuario (UAC)**.
 
-El lanzador pide permisos de administrador y abre la interfaz. La ventana de consola se queda abierta detrás del programa a propósito: si algo falla, ahí verás el mensaje de error. No la cierres hasta que aparezca la ventana gráfica (puede tardar unos segundos mientras carga los servicios).
+El lanzador pide permisos de administrador y abre la interfaz. Mientras se prepara la ventana (unos segundos) aparece una **pantalla de carga** con lo que se está preparando y una barra de progreso. La ventana de consola se queda abierta detrás del programa a propósito: si algo falla, ahí verás el mensaje de error. No la cierres hasta que aparezca la ventana gráfica (puede tardar unos segundos mientras carga los servicios).
 
 Si algo va mal, ejecuta **`Diagnostico.bat`**: la consola se quedará abierta al cerrarse la ventana para que puedas copiar el error. También se genera el archivo **`diagnostico.log`** en esta misma carpeta con todos los pasos y errores.
 
@@ -402,6 +402,24 @@ Contenido del informe: veredicto con sus motivos, datos del equipo (modelo, plac
 | **CON AVISOS** | Pruebas detenidas o sin hacer, incidencias en los días revisados (pantallazos, errores de disco, reinicios), avisos SMART, CPU a 90 °C o más, disco a 60 °C o más, errores WHEA corregidos o pruebas con batería. |
 | **NO APTO** | Errores de cálculo, de memoria o de disco, parada automática (por temperatura o WHEA), errores WHEA, algo grave en el Visor de eventos durante las pruebas o un disco con salud mala. |
 
+### Sensores avanzados (opcional)
+
+Sin drivers, Windows casi nunca da la temperatura real de la CPU. Con **Activar sensores** (hace falta abrir WinTaller como administrador), las pruebas pasan a leer la **temperatura real del procesador**, que lo mide el propio chip en todos los Intel y AMD modernos, además de su **consumo en vatios** y la **temperatura de la gráfica**. Así funciona también la parada automática por temperatura, y el informe muestra las temperaturas reales.
+
+WinTaller **no incluye** estas piezas: al pulsar el botón (y tras confirmarlo) las descarga de sus publicaciones oficiales en GitHub, con la versión y el SHA-256 fijados en el programa:
+
+| Pieza | Qué es | Dónde queda |
+|---|---|---|
+| **LibreHardwareMonitorLib 0.9.6** | Librería que lee los sensores (licencia MPL 2.0). | `C:\ProgramData\WinTaller\sensores` (solo administradores). No instala nada. |
+| **PawnIO 2.2.0** | Driver de Windows que necesita la librería para leer el procesador. Además del SHA-256 se comprueba su firma digital. | Se instala en Windows (`Program Files\PawnIO`) con su propio instalador. |
+
+- Si PawnIO ya estaba instalado (por ejemplo, por un programa de control de ventiladores), se usa ese y no se instala otro.
+- **Al terminar las pruebas**, si lo instaló WinTaller, pregunta si quieres **desinstalarlo**. Si dices que no, el registro lo recuerda y, al cerrar WinTaller, vuelve a avisar. También se puede quitar en cualquier momento con **Quitar driver PawnIO**, que usa su propio desinstalador.
+- El informe indica si se usaron los sensores y si el driver sigue instalado.
+- **Ojo con los juegos:** algunos antitrampas de juegos online bloquean PawnIO. En equipos de clientes que jueguen, desinstálalo siempre al terminar.
+- Si la placa o el procesador no están soportados por la librería, se avisa en el registro y las pruebas siguen con la temperatura que dé Windows.
+- La descarga necesita Internet. Si un cortafuegos bloquea a PowerShell, fallará con un aviso en el registro.
+
 **Temperatura de la CPU:** sin drivers adicionales Windows solo la da en algunas placas (zona térmica ACPI), hace falta abrir WinTaller como administrador y el dato es **orientativo**. Si el equipo no la ofrece, la prueba funciona igual, pero la parada automática por temperatura no puede actuar: vigila el equipo. Muchas placas devuelven por ACPI un **valor fijo** que no es real (por ejemplo, 27,8 °C o 29,8 °C todo el rato): si la temperatura no cambia ni medio grado con el procesador cargado, WinTaller lo avisa en el registro y la marca como **no fiable** en el resumen. Una vez detectado, lo recuerda mientras siga abierto, también en las pruebas de memoria y disco. La frecuencia se calcula con el contador de rendimiento de Windows.
 
 ### Prueba de memoria RAM
@@ -672,7 +690,7 @@ C:\ProgramData\WinTaller\   (solo SYSTEM y Administradores)
 ### Opciones internas de diagnóstico
 
 ```powershell
-# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM, disco y combinada, el Visor de eventos y un informe de ejemplo)
+# Comprobar que el script carga, leer servicios y probar el motor de pruebas (unos segundos de CPU, RAM, disco y combinada, el Visor de eventos, un informe de ejemplo y el estado de los sensores, sin descargar ni instalar nada)
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\WinTaller.ps1 -SelfTest
 
 # Abrir la interfaz, comprobar el diseño y cerrar (para pruebas)

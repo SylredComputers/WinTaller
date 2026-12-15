@@ -4145,7 +4145,7 @@ return [pscustomobject]$res
 # El motor es C# que se compila la primera vez que se usa (Add-Type); va aquí,
 # antes de -SelfTest, para que la autocomprobación pueda probarlo.
 $script:PruebasEngineSource = @'
-// Motor de pruebas de WinTaller (CPU, memoria RAM, disco, prueba combinada y monitor del sistema con
+// Motor de pruebas de WinTaller (CPU, memoria RAM, disco, prueba combinada, sensores y monitor del sistema con
 // vigilancia de errores de hardware WHEA).
 // Escrito desde cero para WinTaller. C# 5 / .NET Framework 4.x (lo que compila
 // Windows PowerShell 5.1). Sin código de terceros.
@@ -4154,6 +4154,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Eventing.Reader;
 using System.IO;
+using System.Reflection;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -4630,6 +4631,8 @@ namespace WinTaller.Pruebas
         public double CpuPercent;
         public double CpuMhz = double.NaN;
         public double CpuTemp = double.NaN;
+        public double CpuWatts = double.NaN;
+        public double GpuTemp = double.NaN;
         public long RamTotalMB;
         public long RamUsedMB;
         public long RamAvailableMB;
@@ -4686,6 +4689,9 @@ namespace WinTaller.Pruebas
         private readonly List<string> wheaDetails = new List<string>();
 
         public double CpuTempLimit = 95.0;
+
+        // Sensores avanzados (opcional). Si están, la temperatura de la CPU sale de ahí.
+        public HardwareSensors Sensors;
 
         public SystemMonitor(int intervalMs, double baseMhz)
         {
@@ -4885,10 +4891,28 @@ namespace WinTaller.Pruebas
                 m.RamUsedMB = m.RamTotalMB - m.RamAvailableMB;
             }
 
+            HardwareSensors sensores = Sensors;
+            bool tempDeSensores = false;
+            if (sensores != null)
+            {
+                SensorReading lectura = sensores.Read();
+                m.CpuWatts = lectura.CpuWatts;
+                m.GpuTemp = lectura.GpuTemp;
+                if (!double.IsNaN(lectura.CpuTemp))
+                {
+                    m.CpuTemp = lectura.CpuTemp;
+                    tempDeSensores = true;
+                    lock (sync) { temperatureSource = "sensor del procesador (" + lectura.CpuTempSensor + ")"; }
+                }
+            }
+
             // La consulta WMI tarda: cada 2 s, y si falla una vez no se repite.
             MonitorSample anterior = Current;
-            if (anterior != null) { m.CpuTemp = anterior.CpuTemp; }
-            if (tempEnabled && (vuelta % 2) == 0) { m.CpuTemp = ReadAcpiTemperature(); }
+            if (!tempDeSensores)
+            {
+                if (anterior != null) { m.CpuTemp = anterior.CpuTemp; }
+                if (tempEnabled && (vuelta % 2) == 0) { m.CpuTemp = ReadAcpiTemperature(); }
+            }
 
             List<IStressTest> aDetener = null;
             lock (sync)
@@ -5959,6 +5983,211 @@ namespace WinTaller.Pruebas
             if (w != null) { w.Join(2000); }
         }
     }
+
+    public sealed class SensorReading
+    {
+        public double CpuTemp = double.NaN;
+        public string CpuTempSensor = "";
+        public double CpuWatts = double.NaN;
+        public double GpuTemp = double.NaN;
+        public string GpuName = "";
+        public string Error = "";
+    }
+
+    // Sensores avanzados: usa LibreHardwareMonitorLib (descargada aparte, de su
+    // publicación oficial) por reflexión, así el motor no depende de ella al
+    // compilarse. La temperatura de la CPU necesita el driver PawnIO instalado.
+    public sealed class HardwareSensors : IDisposable
+    {
+        private readonly object sync = new object();
+        private readonly string folder;
+        private object computer;
+        private PropertyInfo pHardware, pHwType, pHwName, pSensors, pSubHardware, pSensorType, pSensorName, pSensorValue;
+        private MethodInfo mUpdate, mClose;
+        private ResolveEventHandler resolver;
+        private string lastError = "";
+
+        private HardwareSensors(string folder)
+        {
+            this.folder = folder;
+        }
+
+        public string LastError { get { lock (sync) { return lastError; } } }
+        public string Folder { get { return folder; } }
+
+        public static HardwareSensors Open(string folder)
+        {
+            HardwareSensors s = new HardwareSensors(folder);
+            s.Load();
+            return s;
+        }
+
+        private void Load()
+        {
+            string dll = Path.Combine(folder, "LibreHardwareMonitorLib.dll");
+            if (!File.Exists(dll)) { throw new FileNotFoundException("No está la librería de sensores.", dll); }
+            // Las dependencias se cargan de la misma carpeta, sea cual sea la versión que pidan.
+            resolver = delegate(object sender, ResolveEventArgs e)
+            {
+                string nombre = new AssemblyName(e.Name).Name;
+                string ruta = Path.Combine(folder, nombre + ".dll");
+                return File.Exists(ruta) ? Assembly.LoadFrom(ruta) : null;
+            };
+            AppDomain.CurrentDomain.AssemblyResolve += resolver;
+            Assembly a = Assembly.LoadFrom(dll);
+            Type tComputer = a.GetType("LibreHardwareMonitor.Hardware.Computer", true);
+            Type tHardware = a.GetType("LibreHardwareMonitor.Hardware.IHardware", true);
+            Type tSensor = a.GetType("LibreHardwareMonitor.Hardware.ISensor", true);
+            pHardware = tComputer.GetProperty("Hardware");
+            mClose = tComputer.GetMethod("Close", Type.EmptyTypes);
+            pHwType = tHardware.GetProperty("HardwareType");
+            pHwName = tHardware.GetProperty("Name");
+            pSensors = tHardware.GetProperty("Sensors");
+            pSubHardware = tHardware.GetProperty("SubHardware");
+            mUpdate = tHardware.GetMethod("Update", Type.EmptyTypes);
+            pSensorType = tSensor.GetProperty("SensorType");
+            pSensorName = tSensor.GetProperty("Name");
+            pSensorValue = tSensor.GetProperty("Value");
+            computer = Activator.CreateInstance(tComputer);
+            tComputer.GetProperty("IsCpuEnabled").SetValue(computer, true, null);
+            tComputer.GetProperty("IsGpuEnabled").SetValue(computer, true, null);
+            tComputer.GetProperty("IsMotherboardEnabled").SetValue(computer, true, null);
+            tComputer.GetMethod("Open", Type.EmptyTypes).Invoke(computer, null);
+        }
+
+        private static int CpuPriority(string name)
+        {
+            string n = name.ToLowerInvariant();
+            if (n.Contains("distance")) { return -1; }
+            if (n == "cpu package") { return 6; }
+            if (n.StartsWith("core (tctl/tdie)")) { return 5; }
+            if (n.StartsWith("core (tctl)") || n.StartsWith("core (tdie)")) { return 4; }
+            if (n == "core max") { return 3; }
+            if (n == "core average") { return 2; }
+            return 1;
+        }
+
+        private void Visit(object hw, SensorReading r, ref int cpuPriority)
+        {
+            mUpdate.Invoke(hw, null);
+            string tipo = Convert.ToString(pHwType.GetValue(hw, null));
+            string nombreHw = Convert.ToString(pHwName.GetValue(hw, null));
+            bool esCpu = tipo == "Cpu";
+            bool esGpu = tipo.StartsWith("Gpu");
+            Array sensores = pSensors.GetValue(hw, null) as Array;
+            if (sensores != null)
+            {
+                foreach (object s in sensores)
+                {
+                    object valor = pSensorValue.GetValue(s, null);
+                    if (valor == null) { continue; }
+                    double v = Convert.ToDouble(valor);
+                    if (double.IsNaN(v)) { continue; }
+                    string tipoSensor = Convert.ToString(pSensorType.GetValue(s, null));
+                    string nombre = Convert.ToString(pSensorName.GetValue(s, null));
+                    if (tipoSensor == "Temperature" && v > 0 && v < 125)
+                    {
+                        if (esCpu)
+                        {
+                            int p = CpuPriority(nombre);
+                            if (p > cpuPriority || (p == cpuPriority && p == 1 && v > r.CpuTemp))
+                            {
+                                cpuPriority = p;
+                                r.CpuTemp = Math.Round(v, 1);
+                                r.CpuTempSensor = nombre;
+                            }
+                        }
+                        else if (esGpu && (double.IsNaN(r.GpuTemp) || v > r.GpuTemp))
+                        {
+                            r.GpuTemp = Math.Round(v, 1);
+                            r.GpuName = nombreHw;
+                        }
+                    }
+                    else if (tipoSensor == "Power" && esCpu && nombre.ToLowerInvariant().Contains("package") && v >= 0 && v < 1000)
+                    {
+                        r.CpuWatts = Math.Round(v, 1);
+                    }
+                }
+            }
+            Array subs = pSubHardware.GetValue(hw, null) as Array;
+            if (subs != null)
+            {
+                foreach (object sub in subs) { Visit(sub, r, ref cpuPriority); }
+            }
+        }
+
+        public SensorReading Read()
+        {
+            SensorReading r = new SensorReading();
+            lock (sync)
+            {
+                if (computer == null) { r.Error = "sensores cerrados"; return r; }
+                try
+                {
+                    System.Collections.IEnumerable lista = pHardware.GetValue(computer, null) as System.Collections.IEnumerable;
+                    int prioridad = 0;
+                    if (lista != null)
+                    {
+                        foreach (object hw in lista) { Visit(hw, r, ref prioridad); }
+                    }
+                    lastError = "";
+                }
+                catch (Exception ex)
+                {
+                    Exception interna = ex;
+                    while (interna.InnerException != null) { interna = interna.InnerException; }
+                    lastError = interna.Message;
+                    r.Error = interna.Message;
+                }
+            }
+            return r;
+        }
+
+        // Lista de lo que ha encontrado (para el registro).
+        public string[] Describe()
+        {
+            List<string> salida = new List<string>();
+            lock (sync)
+            {
+                if (computer == null) { return salida.ToArray(); }
+                System.Collections.IEnumerable lista = pHardware.GetValue(computer, null) as System.Collections.IEnumerable;
+                if (lista == null) { return salida.ToArray(); }
+                foreach (object hw in lista)
+                {
+                    mUpdate.Invoke(hw, null);
+                    int temperaturas = 0;
+                    Array sensores = pSensors.GetValue(hw, null) as Array;
+                    if (sensores != null)
+                    {
+                        foreach (object s in sensores)
+                        {
+                            if (Convert.ToString(pSensorType.GetValue(s, null)) == "Temperature") { temperaturas++; }
+                        }
+                    }
+                    salida.Add(string.Format("{0}: {1} ({2} sensores de temperatura)", pHwType.GetValue(hw, null), pHwName.GetValue(hw, null), temperaturas));
+                }
+            }
+            return salida.ToArray();
+        }
+
+        // Cierra la librería y suelta el driver (necesario antes de desinstalarlo).
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                if (computer != null)
+                {
+                    try { mClose.Invoke(computer, null); } catch (Exception) { }
+                    computer = null;
+                }
+            }
+            if (resolver != null)
+            {
+                AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+                resolver = null;
+            }
+        }
+    }
 }
 '@
 $script:PruebasEngine = $null
@@ -6934,7 +7163,8 @@ function Build-PruebasReport {
     Add-Html '<h2>Temperaturas y carga</h2><table>'
     if ($temp -and $temp.Available -and -not $temp.Constant) {
         Add-Fila 'Temperatura de CPU' ('mínima {0} °C · media {1} °C · máxima {2} °C' -f $temp.Min, $temp.Avg, $temp.Max) $(if ($temp.Max -ge 90) { 'WARN' } else { 'OK' })
-        Add-Fila 'Origen' ('{0} (sin drivers adicionales; dato orientativo)' -f $Result.TempSource)
+        if ($Result.UsesSensors -and [string]$Result.TempSource -like 'sensor del procesador*') { Add-Fila 'Origen' $Result.TempSource }
+        else { Add-Fila 'Origen' ('{0} (sin drivers adicionales; dato orientativo)' -f $Result.TempSource) }
     } elseif ($temp -and $temp.Constant) {
         Add-Fila 'Temperatura de CPU' ('no disponible: el equipo da un valor fijo ({0} °C) que no es real' -f $temp.Max)
     } else {
@@ -6943,6 +7173,16 @@ function Build-PruebasReport {
     $tempsDisco = @($pruebas | Where-Object { $_.Test -eq 'DISK' -and $null -ne $_.DiskTempMax } | ForEach-Object { $_.DiskTempMax })
     if ($tempsDisco.Count -gt 0) { Add-Fila 'Temperatura máxima del disco' ('{0} °C' -f ($tempsDisco | Measure-Object -Maximum).Maximum) }
     if ($temp -and $null -ne $temp.CpuAvg) { Add-Fila 'Carga de CPU' ('media {0} % · máxima {1} %' -f $temp.CpuAvg, $temp.CpuMax) }
+    $muestrasT = @($Result.Samples | Where-Object { $_ })
+    $vatios = @($muestrasT | Where-Object { $null -ne $_.CpuWatts -and -not [double]::IsNaN([double]$_.CpuWatts) } | ForEach-Object { [double]$_.CpuWatts })
+    if ($vatios.Count -gt 0) { Add-Fila 'Consumo del procesador' ('máximo {0:N1} W · medio {1:N1} W' -f ($vatios | Measure-Object -Maximum).Maximum, ($vatios | Measure-Object -Average).Average) }
+    $gpu = @($muestrasT | Where-Object { $null -ne $_.GpuTemp -and -not [double]::IsNaN([double]$_.GpuTemp) } | ForEach-Object { [double]$_.GpuTemp })
+    if ($gpu.Count -gt 0) { Add-Fila 'Temperatura de la gráfica' ('máxima {0:N1} °C' -f ($gpu | Measure-Object -Maximum).Maximum) $(if (($gpu | Measure-Object -Maximum).Maximum -ge 90) { 'WARN' } else { 'OK' }) }
+    if ($Result.UsesSensors) {
+        $textoPawn = 'se usó el driver PawnIO para leer los sensores'
+        if ($Result.PawnIo -and $Result.PawnIo.Installed) { $textoPawn += ' (sigue instalado en el equipo)' } else { $textoPawn += ' (ya no está instalado)' }
+        Add-Fila 'Sensores' $textoPawn
+    }
     Add-Html '</table>'
     $svg = ConvertTo-PruebasSvg $Result.Samples -ShowTemperature ([bool]($temp -and $temp.Available -and -not $temp.Constant))
     if ($svg) { Add-Html ('<div class="grafica">{0}</div>' -f $svg) }
@@ -7029,6 +7269,193 @@ function Invoke-PruebasReportSelfCheck {
     }
     $res.Problems = @($problemas)
     $res.Ok = ($problemas.Count -eq 0)
+    return $res
+}
+
+# --- Sensores avanzados (opcional) ------------------------------------------
+# Para leer la temperatura real de la CPU hacen falta dos piezas que WinTaller
+# NO incluye: la librería LibreHardwareMonitorLib (MPL 2.0) y el driver PawnIO.
+# Se descargan solo si el técnico lo pide, de sus publicaciones oficiales en
+# GitHub y con la versión y el SHA-256 fijados aquí (si no coinciden, no se usan).
+$script:PruebasLhm = [pscustomobject]@{
+    Version  = '0.9.6'
+    Url      = 'https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip'
+    Sha256   = '086D9F1B5A99E643EDC2CFAAAC16051685B551E4C5AC0B32A57C58C0E529C001'
+    MaxBytes = 32MB
+    Files    = @('LibreHardwareMonitorLib.dll', 'BlackSharp.Core.dll', 'DiskInfoToolkit.dll', 'HidSharp.dll', 'RAMSPDToolkit-NDD.dll',
+                 'System.Buffers.dll', 'System.Memory.dll', 'System.Numerics.Vectors.dll', 'System.Runtime.CompilerServices.Unsafe.dll')
+}
+$script:PruebasPawnIo = [pscustomobject]@{
+    Version  = '2.2.0'
+    Url      = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'
+    Sha256   = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
+    MaxBytes = 16MB
+}
+
+function Get-PruebasSensorRoot { return (Join-Path $env:ProgramData 'WinTaller\sensores') }
+function Get-PruebasSensorFolder { return (Join-Path (Get-PruebasSensorRoot) ('LibreHardwareMonitor-' + $script:PruebasLhm.Version)) }
+function Get-PruebasPawnIoMarker { return (Join-Path (Get-PruebasSensorRoot) 'pawnio-instalado-por-wintaller.txt') }
+
+# Estado de PawnIO según su entrada de «Programas instalados».
+function Get-PruebasPawnIoState {
+    $estado = [pscustomobject]@{ Installed = $false; Version = ''; Uninstall = ''; QuietUninstall = ''; ByWinTaller = $false }
+    foreach ($clave in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO')) {
+        try {
+            $p = Get-ItemProperty -LiteralPath $clave -ErrorAction Stop
+            $estado.Installed = $true
+            $estado.Version = [string]$p.DisplayVersion
+            $estado.Uninstall = [string]$p.UninstallString
+            $estado.QuietUninstall = [string]$p.QuietUninstallString
+            break
+        } catch { }
+    }
+    $estado.ByWinTaller = $estado.Installed -and (Test-Path -LiteralPath (Get-PruebasPawnIoMarker))
+    return $estado
+}
+
+function Get-PruebasSensorStatus {
+    $carpeta = Get-PruebasSensorFolder
+    $faltan = @($script:PruebasLhm.Files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $carpeta $_)) })
+    return [pscustomobject]@{ LibReady = ($faltan.Count -eq 0); Folder = $carpeta; PawnIo = (Get-PruebasPawnIoState) }
+}
+
+# Descarga un archivo de GitHub y comprueba su SHA-256. Si no coincide, lo borra
+# y falla. Solo acepta redirecciones a github.com o *.githubusercontent.com.
+function Get-PruebasVerifiedFile {
+    param([string]$Url, [string]$Sha256, [string]$Destination, [long]$MaxBytes)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction Stop }
+    $peticion = [System.Net.HttpWebRequest]::Create($Url)
+    $peticion.UserAgent = 'WinTaller'
+    $peticion.AllowAutoRedirect = $true
+    $peticion.MaximumAutomaticRedirections = 5
+    $peticion.Timeout = 30000
+    $peticion.ReadWriteTimeout = 60000
+    $respuesta = $peticion.GetResponse()
+    try {
+        $final = $respuesta.ResponseUri
+        if ($final.Scheme -ne 'https' -or -not ($final.Host -eq 'github.com' -or $final.Host.EndsWith('.githubusercontent.com'))) {
+            throw ('la descarga se ha redirigido a un servidor no esperado ({0})' -f $final.Host)
+        }
+        if ([long]$respuesta.ContentLength -gt $MaxBytes) { throw 'el archivo es más grande de lo esperado' }
+        $entrada = $respuesta.GetResponseStream()
+        $salida = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $buffer = New-Object byte[] 81920
+            $leidos = [long]0
+            while (($n = $entrada.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $leidos += $n
+                if ($leidos -gt $MaxBytes) { throw 'el archivo es más grande de lo esperado' }
+                $salida.Write($buffer, 0, $n)
+            }
+        } finally {
+            $salida.Dispose()
+            $entrada.Dispose()
+        }
+    } finally {
+        $respuesta.Close()
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $flujo = [System.IO.File]::OpenRead($Destination)
+    try { $obtenido = ([BitConverter]::ToString($sha.ComputeHash($flujo)) -replace '-', '').ToUpperInvariant() } finally { $flujo.Dispose(); $sha.Dispose() }
+    if ($obtenido -cne $Sha256.ToUpperInvariant()) {
+        Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        throw ("el SHA-256 no coincide con el de la publicación oficial.`nEsperado: {0}`nObtenido: {1}`nSe ha borrado el archivo descargado." -f $Sha256, $obtenido)
+    }
+    return $Destination
+}
+
+# Descarga la librería (si falta) y, si se pide, instala PawnIO. Se ejecuta en
+# segundo plano con permisos de administrador. No toca la interfaz.
+function Install-PruebasSensorSupport {
+    param([bool]$InstallPawnIo)
+    $res = [pscustomobject]@{ Ok = $false; Error = ''; Folder = (Get-PruebasSensorFolder); LibDownloaded = $false; PawnIoInstalledNow = $false; PawnIo = $null; Steps = @() }
+    $pasos = New-Object System.Collections.ArrayList
+    $descargas = @()
+    try {
+        if (-not $script:IsAdmin) { throw 'hace falta abrir WinTaller como administrador' }
+        $trabajo = Get-WorkDir
+        [void](Get-SecureDataRoot)
+        [void](Initialize-SecureDirectory -Path (Get-PruebasSensorRoot))
+        $estado = Get-PruebasSensorStatus
+        if (-not $estado.LibReady) {
+            $zip = Join-Path $trabajo ('wintaller_lhm_{0}.zip' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+            $descargas += $zip
+            [void](Get-PruebasVerifiedFile -Url $script:PruebasLhm.Url -Sha256 $script:PruebasLhm.Sha256 -Destination $zip -MaxBytes $script:PruebasLhm.MaxBytes)
+            [void]$pasos.Add(('LibreHardwareMonitorLib {0} descargada y comprobada (SHA-256 correcto).' -f $script:PruebasLhm.Version))
+            $carpeta = Initialize-SecureDirectory -Path (Get-PruebasSensorFolder)
+            Add-Type -AssemblyName System.IO.Compression
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archivo = [System.IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                foreach ($nombre in $script:PruebasLhm.Files) {
+                    $entrada = $archivo.Entries | Where-Object { $_.FullName -ceq $nombre } | Select-Object -First 1
+                    if (-not $entrada) { throw ('el ZIP oficial no contiene {0}' -f $nombre) }
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entrada, (Join-Path $carpeta $nombre), $true)
+                }
+            } finally {
+                $archivo.Dispose()
+            }
+            $res.LibDownloaded = $true
+        }
+        $pawn = Get-PruebasPawnIoState
+        if ($InstallPawnIo -and -not $pawn.Installed) {
+            $setup = Join-Path $trabajo ('wintaller_{0}_PawnIO_setup.exe' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+            $descargas += $setup
+            [void](Get-PruebasVerifiedFile -Url $script:PruebasPawnIo.Url -Sha256 $script:PruebasPawnIo.Sha256 -Destination $setup -MaxBytes $script:PruebasPawnIo.MaxBytes)
+            $firma = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($firma.Status -ne 'Valid') { throw ('la firma digital del instalador de PawnIO no es válida ({0})' -f $firma.Status) }
+            [void]$pasos.Add(('Instalador de PawnIO {0} descargado: SHA-256 y firma digital correctos ({1}).' -f $script:PruebasPawnIo.Version, $firma.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)))
+            $proceso = Start-Process -FilePath $setup -ArgumentList '-install -silent' -PassThru -WindowStyle Hidden
+            if (-not $proceso.WaitForExit(180000)) { throw 'la instalación de PawnIO no ha terminado en 3 minutos' }
+            $pawn = Get-PruebasPawnIoState
+            if (-not $pawn.Installed) { throw ('el instalador de PawnIO ha terminado (código {0}) pero no aparece instalado' -f $proceso.ExitCode) }
+            [System.IO.File]::WriteAllText((Get-PruebasPawnIoMarker), ('PawnIO {0} instalado por WinTaller el {1:dd/MM/yyyy HH:mm} para las pruebas.' -f $pawn.Version, (Get-Date)))
+            $res.PawnIoInstalledNow = $true
+            [void]$pasos.Add(('PawnIO {0} instalado.' -f $pawn.Version))
+        }
+        $res.PawnIo = Get-PruebasPawnIoState
+        $res.Ok = $true
+    } catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        $res.Error = $ex.Message
+    } finally {
+        foreach ($d in $descargas) { if ($d -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } }
+    }
+    $res.Steps = @($pasos)
+    if (-not $res.PawnIo) { $res.PawnIo = Get-PruebasPawnIoState }
+    return $res
+}
+
+# Desinstala PawnIO con su propio desinstalador (el registrado en Windows). Solo
+# se ejecuta si está en %ProgramFiles%\PawnIO. No toca la interfaz.
+function Remove-PruebasPawnIo {
+    $res = [pscustomobject]@{ Ok = $false; Error = ''; WasInstalled = $false }
+    try {
+        if (-not $script:IsAdmin) { throw 'hace falta abrir WinTaller como administrador' }
+        $estado = Get-PruebasPawnIoState
+        $res.WasInstalled = $estado.Installed
+        if ($estado.Installed) {
+            $comando = $estado.QuietUninstall
+            if (-not $comando) { $comando = $estado.Uninstall }
+            if ($comando -notmatch '^\s*"([^"]+)"') { throw ('no se reconoce el desinstalador registrado: {0}' -f $comando) }
+            $exe = $Matches[1]
+            $permitida = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'PawnIO')) + '\'
+            $completa = [System.IO.Path]::GetFullPath($exe)
+            if (-not $completa.StartsWith($permitida, [System.StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $completa)) {
+                throw ('el desinstalador registrado no está en la carpeta de PawnIO: {0}' -f $completa)
+            }
+            $proceso = Start-Process -FilePath $completa -ArgumentList '-uninstall -silent' -PassThru -WindowStyle Hidden
+            if (-not $proceso.WaitForExit(180000)) { throw 'la desinstalación de PawnIO no ha terminado en 3 minutos' }
+            if ((Get-PruebasPawnIoState).Installed) { throw ('el desinstalador ha terminado (código {0}) pero PawnIO sigue instalado; puede que haga falta reiniciar' -f $proceso.ExitCode) }
+        }
+        $marca = Get-PruebasPawnIoMarker
+        if (Test-Path -LiteralPath $marca) { Remove-Item -LiteralPath $marca -Force -ErrorAction SilentlyContinue }
+        $res.Ok = $true
+    } catch {
+        $res.Error = $_.Exception.Message
+    }
     return $res
 }
 
@@ -7202,6 +7629,18 @@ if ($SelfTest) {
         exit 1
     }
     Write-Host 'Informe de pruebas: autocomprobación correcta.'
+    Write-Host ''
+    Write-Host '--- Pruebas: sensores avanzados (solo comprobación, no descarga ni instala nada) ---'
+    $estadoSensores = Get-PruebasSensorStatus
+    Write-Host ('Librería de sensores descargada: {0} | PawnIO instalado: {1} {2}' -f $estadoSensores.LibReady, $estadoSensores.PawnIo.Installed, $estadoSensores.PawnIo.Version)
+    $hashesOk = ($script:PruebasLhm.Sha256 -match '^[0-9A-F]{64}$' -and $script:PruebasPawnIo.Sha256 -match '^[0-9A-F]{64}$' -and $script:PruebasLhm.Url -like 'https://github.com/*' -and $script:PruebasPawnIo.Url -like 'https://github.com/*')
+    $tipoSensores = [bool]('WinTaller.Pruebas.HardwareSensors' -as [type])
+    Write-Host ('Descargas fijadas en GitHub con SHA-256: {0} | lector de sensores compilado: {1}' -f $hashesOk, $tipoSensores)
+    if (-not $hashesOk -or -not $tipoSensores) {
+        Write-Host 'ERROR (Pruebas sensores): faltan las descargas fijadas o el lector de sensores'
+        exit 1
+    }
+    Write-Host 'Sensores avanzados: autocomprobación correcta.'
     exit 0
 }
 
@@ -7251,7 +7690,161 @@ if ($script:IsAdmin -and -not $SelfTest) {
 $script:uiFont   = New-Object System.Drawing.Font('Segoe UI', 9)
 $script:boldFont = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
 
+# --- Pantalla de carga -------------------------------------------------------
+# Mientras se crean la ventana y sus pestañas (unos segundos), se muestra una
+# pantalla con el logo, la versión, lo que se está haciendo y una barra. Va en
+# su propio hilo (runspace STA con su propio bucle de mensajes) para que se
+# pinte y se mueva aunque el hilo principal esté ocupado. El hilo principal solo
+# escribe en una tabla compartida: texto, porcentaje y orden de cerrar.
+$script:SplashState = [hashtable]::Synchronized(@{ Text = 'Iniciando WinTaller...'; Percent = 0; Close = $false })
+$script:SplashJob = $null
+$script:SplashWorker = @'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$azul = [System.Drawing.Color]::FromArgb(0, 120, 215)
+$ventana = New-Object System.Windows.Forms.Form
+$ventana.FormBorderStyle = 'None'
+$ventana.StartPosition = 'CenterScreen'
+$ventana.Size = New-Object System.Drawing.Size(480, 240)
+$ventana.BackColor = [System.Drawing.Color]::FromArgb(200, 200, 205)
+$ventana.Padding = New-Object System.Windows.Forms.Padding(1)
+$ventana.ShowInTaskbar = $true
+$ventana.Text = 'WinTaller'
+try {
+    $bytes = [Convert]::FromBase64String($IconoBase64)
+    $ventana.Icon = New-Object System.Drawing.Icon((New-Object System.IO.MemoryStream(, $bytes)))
+} catch { }
+
+$fondo = New-Object System.Windows.Forms.Panel
+$fondo.Dock = 'Fill'
+$fondo.BackColor = [System.Drawing.Color]::White
+$ventana.Controls.Add($fondo)
+
+$imagen = New-Object System.Windows.Forms.PictureBox
+$imagen.Location = New-Object System.Drawing.Point(28, 34)
+$imagen.Size = New-Object System.Drawing.Size(64, 64)
+$imagen.SizeMode = 'Zoom'
+try {
+    $bytes = [Convert]::FromBase64String($IconoBase64)
+    $icono = New-Object System.Drawing.Icon((New-Object System.IO.MemoryStream(, $bytes)), 64, 64)
+    $imagen.Image = $icono.ToBitmap()
+} catch { }
+$fondo.Controls.Add($imagen)
+
+$titulo = New-Object System.Windows.Forms.Label
+$titulo.Text = 'WinTaller'
+$titulo.Font = New-Object System.Drawing.Font('Segoe UI', 22, [System.Drawing.FontStyle]::Bold)
+$titulo.ForeColor = $azul
+$titulo.Location = New-Object System.Drawing.Point(106, 30)
+$titulo.AutoSize = $true
+$fondo.Controls.Add($titulo)
+
+$lema = New-Object System.Windows.Forms.Label
+$lema.Text = ('Revisa, repara, optimiza y protege Windows · versión {0}' -f $Version)
+$lema.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$lema.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+$lema.Location = New-Object System.Drawing.Point(109, 76)
+$lema.AutoSize = $true
+$fondo.Controls.Add($lema)
+
+$estadoTexto = New-Object System.Windows.Forms.Label
+$estadoTexto.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$estadoTexto.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
+$estadoTexto.Location = New-Object System.Drawing.Point(28, 134)
+$estadoTexto.Size = New-Object System.Drawing.Size(424, 22)
+$estadoTexto.AutoEllipsis = $true
+$estadoTexto.Text = [string]$Estado.Text
+$fondo.Controls.Add($estadoTexto)
+
+$barra = New-Object System.Windows.Forms.ProgressBar
+$barra.Location = New-Object System.Drawing.Point(28, 160)
+$barra.Size = New-Object System.Drawing.Size(424, 10)
+$barra.Minimum = 0
+$barra.Maximum = 1000
+$barra.Style = 'Continuous'
+$fondo.Controls.Add($barra)
+
+$pie = New-Object System.Windows.Forms.Label
+$pie.Text = 'Sylred Computers'
+$pie.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+$pie.ForeColor = [System.Drawing.Color]::FromArgb(140, 140, 140)
+$pie.Location = New-Object System.Drawing.Point(28, 200)
+$pie.AutoSize = $true
+$fondo.Controls.Add($pie)
+
+# La barra avanza hacia el porcentaje de la etapa actual y, mientras espera
+# la siguiente, sigue moviéndose despacio para que se vea que no está parada.
+$valor = 0.0
+$reloj = New-Object System.Windows.Forms.Timer
+$reloj.Interval = 40
+$reloj.add_Tick({
+    if ($Estado.Close) {
+        $reloj.Stop()
+        $ventana.Close()
+        return
+    }
+    $objetivo = [double]$Estado.Percent * 10
+    if ($script:valor -lt $objetivo) {
+        $script:valor = [math]::Min($objetivo, $script:valor + 12)
+    } elseif ($script:valor -lt [math]::Min($objetivo + 80, 980)) {
+        $script:valor += 0.6
+    }
+    $barra.Value = [int][math]::Min(1000, $script:valor)
+    $texto = [string]$Estado.Text
+    if ($estadoTexto.Text -ne $texto) { $estadoTexto.Text = $texto }
+})
+$ventana.add_Shown({ $reloj.Start() })
+[System.Windows.Forms.Application]::Run($ventana)
+$reloj.Dispose()
+$ventana.Dispose()
+'@
+
+function Start-Splash {
+    if ($SelfTest -or $UiSmokeTest -or $script:SplashJob) { return }
+    try {
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+        $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $rs.Open()
+        $rs.SessionStateProxy.SetVariable('Estado', $script:SplashState)
+        $rs.SessionStateProxy.SetVariable('IconoBase64', $script:AppIconBase64)
+        $rs.SessionStateProxy.SetVariable('Version', $script:AppVersion)
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($script:SplashWorker)
+        $script:SplashJob = [pscustomobject]@{ PS = $ps; Runspace = $rs; Handle = $ps.BeginInvoke() }
+    } catch {
+        Write-Diag ('No se pudo mostrar la pantalla de carga: ' + $_.Exception.Message)
+        $script:SplashJob = $null
+    }
+}
+
+function Update-Splash {
+    param([string]$Text, [int]$Percent)
+    if (-not $script:SplashJob) { return }
+    $script:SplashState.Text = $Text
+    $script:SplashState.Percent = $Percent
+}
+
+function Close-Splash {
+    $trabajo = $script:SplashJob
+    if (-not $trabajo) { return }
+    $script:SplashJob = $null
+    $script:SplashState.Close = $true
+    try {
+        $reloj = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $trabajo.Handle.IsCompleted -and $reloj.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 20 }
+        if ($trabajo.Handle.IsCompleted) { [void]$trabajo.PS.EndInvoke($trabajo.Handle) }
+    } catch {
+        Write-Diag ('Pantalla de carga: ' + $_.Exception.Message)
+    }
+    try { $trabajo.PS.Dispose() } catch { }
+    try { $trabajo.Runspace.Dispose() } catch { }
+}
+
 Write-Diag 'Creando la ventana principal...'
+Start-Splash
+Update-Splash 'Creando la ventana principal...' 4
 try {
 
 # ---------------------------------------------------------------------------
@@ -7292,6 +7885,18 @@ $script:form.add_FormClosing({
         }
         try { Stop-PruebasNow } catch { }
     }
+    try {
+        if ((Get-PruebasPawnIoState).ByWinTaller) {
+            $respuestaPawn = [System.Windows.Forms.MessageBox]::Show(
+                "El driver PawnIO que instaló WinTaller para los sensores sigue instalado.`n`n¿Cerrar sin quitarlo? (Pulsa No y luego «Quitar driver PawnIO» en Sistema > Pruebas para desinstalarlo.)",
+                "$script:AppName - PawnIO", 'YesNo', 'Warning', 'Button2')
+            if ($respuestaPawn -ne 'Yes') {
+                $eventArgs.Cancel = $true
+                return
+            }
+        }
+    } catch { }
+    try { Close-PruebasSensor } catch { }
     if ($script:wingetProcess) {
         $respuesta = [System.Windows.Forms.MessageBox]::Show(
             "Hay una instalación de programas en curso.`n`nSi cierras ahora se cancelará. Cerrar igualmente?",
@@ -7472,6 +8077,8 @@ $rootLayout.Controls.Add($statusStrip, 0, 2)
 # ---------------------------------------------------------------------------
 # Pestaña: Servicios
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando la pestaña Servicios...' 10
 
 $tabServices = New-Object System.Windows.Forms.TabPage
 $tabServices.Text = 'Servicios'
@@ -7762,6 +8369,8 @@ $btnInfo.add_Click({ Show-InfoForCurrentRow })
 # Pestaña: Optimización
 # ---------------------------------------------------------------------------
 
+Update-Splash 'Preparando Limpieza y mantenimiento...' 20
+
 $tabOptimize = New-Object System.Windows.Forms.TabPage
 $tabOptimize.Text = 'Limpieza y mantenimiento'
 $tabOptimize.Padding = New-Object System.Windows.Forms.Padding(8)
@@ -8045,6 +8654,8 @@ $btnEmptyFolders.add_Click({ Invoke-EmptyFolderScan })
 # ---------------------------------------------------------------------------
 # Pestaña: Programas (instalador tipo Ninite con winget)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando el instalador de programas...' 30
 
 function New-AppEntry {
     param(
@@ -8346,6 +8957,8 @@ $script:wingetTimer.add_Tick({ Step-WingetQueue })
 # ---------------------------------------------------------------------------
 # Pestaña: Desinstalar (programas del usuario y componentes de Windows)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Desinstalar...' 38
 
 $script:uninstApps        = @()
 $script:uninstLoaded      = $false
@@ -10128,6 +10741,8 @@ $uninstTip.SetToolTip($script:btnUninstDanger, 'Explica que tipos de programas e
 # ---------------------------------------------------------------------------
 # Pestaña: Rendimiento (antes "Equipo": ajustes según sea sobremesa o portátil)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Rendimiento...' 45
 # Cada ajuste muestra su estado actual en este equipo, para saber qué va a
 # cambiar antes de aplicarlo. Los ajustes ya aplicados aparecen en verde y
 # sin marcar. El diagnóstico (discos, pantallazos, memoria, informes) está en
@@ -11662,6 +12277,8 @@ function Complete-EquipoReport {
 # ---------------------------------------------------------------------------
 # Pestaña: Drivers (componentes del equipo y Windows Update)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Drivers...' 52
 
 $tabDrivers = New-Object System.Windows.Forms.TabPage
 $tabDrivers.Text = 'Drivers'
@@ -13327,6 +13944,8 @@ $btnDrvClear.add_Click({
 # Pestaña: Copias (carpetas concretas o imagen completa del sistema)
 # ---------------------------------------------------------------------------
 
+Update-Splash 'Preparando Copias de seguridad...' 60
+
 # Estado de la pestaña Copias
 $script:bkMode          = 'files'
 $script:bkProcess       = $null
@@ -14636,6 +15255,8 @@ $btnBkClear.add_Click({
 # ---------------------------------------------------------------------------
 # Pestaña: Seguridad (Microsoft Defender y revisión rápida del equipo)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Seguridad...' 66
 # Usa solo herramientas de Windows: Microsoft Defender (MpCmdRun.exe y el
 # módulo Defender), el Centro de seguridad (root/SecurityCenter2) y consultas
 # de configuración. La revisión no cambia nada: solo informa.
@@ -15818,6 +16439,8 @@ Add-TabLog $script:secLog 'Los análisis, la actualización de firmas y eliminar
 # ---------------------------------------------------------------------------
 # Subpestaña: Antivirus (Sylred Antivirus)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Antivirus...' 72
 # Integración opcional con Sylred Antivirus, que se instala aparte. WinTaller
 # solo lee el estado de su servicio y le pide acciones sin privilegios
 # (analizar, actualizar firmas, cuarentena). Restaurar, eliminar, ignorar y
@@ -17186,6 +17809,8 @@ $btnAvClear.add_Click({ $script:avLog.Clear() })
 # Subpestaña: Inicio (programas que arrancan con Windows)
 # ---------------------------------------------------------------------------
 
+Update-Splash 'Preparando Inicio...' 77
+
 $tabInicio = New-Object System.Windows.Forms.TabPage
 $tabInicio.Text = 'Inicio'
 $tabInicio.Padding = New-Object System.Windows.Forms.Padding(8)
@@ -17523,6 +18148,8 @@ $btnIniClear.add_Click({ $script:iniLog.Clear() })
 # ---------------------------------------------------------------------------
 # Subpestaña: Puertos (puertos abiertos en este equipo)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Puertos...' 82
 # El escaneo solo lee: puertos a la escucha, programa que los abre, su firma
 # digital y si el cortafuegos de Windows deja entrar conexiones. Lo único que
 # cambia algo es "Bloquear puerto", que crea una regla de entrada propia
@@ -18385,6 +19012,8 @@ Add-TabLog $script:ptLog 'Bloquear o desbloquear un puerto necesita permisos de 
 # ---------------------------------------------------------------------------
 # Subpestaña: Privacidad (telemetría de Windows y de los programas)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Privacidad...' 87
 # "Escanear" busca en este equipo los servicios, tareas programadas y ajustes
 # que envían datos de uso al fabricante. Cada elemento se puede desactivar y
 # volver a activar. Antes de desactivar se guarda la misma copia de ajustes
@@ -19229,6 +19858,8 @@ Add-TabLog $script:pvLog 'Chrome y Visual Studio Code no admiten este ajuste des
 # ---------------------------------------------------------------------------
 # Pestaña: Pruebas (estrés y diagnóstico del equipo)
 # ---------------------------------------------------------------------------
+
+Update-Splash 'Preparando Pruebas...' 92
 # Las pruebas las hace el motor C# (Initialize-PruebasEngine) en sus propios
 # hilos de prioridad baja: la ventana sigue respondiendo y el botón Detener
 # actúa en cualquier momento. Un temporizador lee el estado cada segundo.
@@ -19529,6 +20160,37 @@ $script:lblPrEventsNote = New-PruebasNote
 $script:lblPrEventsNote.Text = 'Busca errores de hardware (WHEA), pantallazos azules, reinicios y apagados inesperados y errores de disco en esos días y durante las pruebas. Mientras duran las pruebas se vigilan los errores WHEA: si aparece uno, se detienen.'
 $prEventsTable.Controls.Add($script:lblPrEventsNote, 0, 2)
 $prEventsTable.SetColumnSpan($script:lblPrEventsNote, 2)
+
+# --- Sensores avanzados (opcional) ---
+$script:grpPrSensors = New-Object System.Windows.Forms.GroupBox
+$script:grpPrSensors.Text = 'Sensores avanzados (opcional)'
+$script:grpPrSensors.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 6)
+$script:grpPrSensors.Width = 380
+$script:grpPrSensors.Height = 230
+$prConfig.Controls.Add($script:grpPrSensors)
+$prSensorsLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$prSensorsLayout.Dock = 'Fill'
+$prSensorsLayout.ColumnCount = 1
+$prSensorsLayout.RowCount = 2
+[void]$prSensorsLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$prSensorsLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 42)))
+$script:grpPrSensors.Controls.Add($prSensorsLayout)
+$script:lblPrSensors = New-PruebasNote
+$script:lblPrSensors.Text = 'Comprobando...'
+$prSensorsLayout.Controls.Add($script:lblPrSensors, 0, 0)
+$prSensorsButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$prSensorsButtons.Dock = 'Fill'
+$prSensorsButtons.WrapContents = $false
+$prSensorsLayout.Controls.Add($prSensorsButtons, 0, 1)
+$script:btnPrSensorsOn = New-ActionButton 'Activar sensores'
+$prSensorsButtons.Controls.Add($script:btnPrSensorsOn)
+$script:btnPrPawnOff = New-ActionButton 'Quitar driver PawnIO'
+$script:btnPrPawnOff.Enabled = $false
+$prSensorsButtons.Controls.Add($script:btnPrPawnOff)
+$prTip.SetToolTip($script:btnPrSensorsOn, 'Descarga la librería de sensores y, si hace falta, instala el driver PawnIO (pide confirmación).')
+$prTip.SetToolTip($script:btnPrPawnOff, 'Desinstala el driver PawnIO con su propio desinstalador.')
+$script:prSensors = $null
+$script:prSensorsBusy = $false
 
 # --- Avisos ---
 $grpPrAviso = New-Object System.Windows.Forms.GroupBox
@@ -19957,10 +20619,172 @@ function Set-PruebasCustomProfile {
     Update-PruebasTotal
 }
 
+# Estado de los sensores avanzados en su grupo.
+function Update-PruebasSensorStatus {
+    try { $estado = Get-PruebasSensorStatus } catch { $script:lblPrSensors.Text = 'No se pudo comprobar el estado de los sensores.'; return }
+    $lineas = New-Object System.Collections.ArrayList
+    if ($script:prSensors) {
+        $lectura = $script:prSensors.Read()
+        $texto = 'ACTIVOS'
+        if (-not [double]::IsNaN($lectura.CpuTemp)) { $texto += (' · CPU {0} °C ({1})' -f $lectura.CpuTemp, $lectura.CpuTempSensor) } else { $texto += ' · sin temperatura de CPU' }
+        if (-not [double]::IsNaN($lectura.CpuWatts)) { $texto += (' · {0} W' -f $lectura.CpuWatts) }
+        if (-not [double]::IsNaN($lectura.GpuTemp)) { $texto += (' · gráfica {0} °C' -f $lectura.GpuTemp) }
+        [void]$lineas.Add($texto + '. Las pruebas usarán estas temperaturas.')
+    } else {
+        [void]$lineas.Add('Temperatura real de la CPU, consumo y gráfica. Necesita la librería LibreHardwareMonitor y el driver PawnIO, que WinTaller no incluye: se descargan de GitHub (versión y SHA-256 comprobados) al pulsar «Activar sensores».')
+    }
+    if ($estado.PawnIo.Installed) {
+        $origen = 'ya estaba instalado (no lo ha puesto WinTaller)'
+        if ($estado.PawnIo.ByWinTaller) { $origen = 'instalado por WinTaller: quítalo al terminar' }
+        [void]$lineas.Add(('Driver PawnIO {0}: {1}.' -f $estado.PawnIo.Version, $origen))
+    } else {
+        [void]$lineas.Add('Driver PawnIO: no instalado.')
+    }
+    if (-not $script:prSensors) {
+        [void]$lineas.Add('Aviso: algunos antitrampas de juegos bloquean PawnIO. Desinstálalo al terminar en equipos de clientes que jueguen online.')
+    }
+    $script:lblPrSensors.Text = ($lineas -join [Environment]::NewLine)
+    $libre = -not $script:prRun -and -not $script:prSensorsBusy
+    $script:btnPrSensorsOn.Enabled = $libre -and -not $script:prSensors
+    $script:btnPrPawnOff.Enabled = $libre -and $estado.PawnIo.Installed
+}
+
+function Enable-PruebasSensor {
+    if ($script:prRun -or $script:prSensorsBusy -or $script:prSensors) { return }
+    if (-not $script:IsAdmin) { [void](Assert-Admin); return }
+    $estado = Get-PruebasSensorStatus
+    $instalarPawn = -not $estado.PawnIo.Installed
+    $texto = "Para leer los sensores reales WinTaller va a:`n`n"
+    if (-not $estado.LibReady) { $texto += ("- Descargar LibreHardwareMonitorLib {0} (licencia MPL 2.0) de su publicación oficial en GitHub y comprobar su SHA-256.`n" -f $script:PruebasLhm.Version) }
+    if ($instalarPawn) {
+        $texto += ("- Descargar el driver PawnIO {0} (de namazso) de su publicación oficial en GitHub, comprobar su SHA-256 y su firma digital, e instalarlo.`n`n" -f $script:PruebasPawnIo.Version)
+        $texto += "PawnIO es un driver de Windows: se queda instalado hasta que lo quites. Al terminar las pruebas WinTaller te preguntará si quieres desinstalarlo (también puedes hacerlo con «Quitar driver PawnIO»).`n`n"
+        $texto += "Algunos antitrampas de juegos online lo bloquean o no les gusta encontrarlo: en equipos de clientes que jueguen, desinstálalo al terminar.`n`n"
+    } else {
+        $texto += ("- Usar el driver PawnIO {0}, que ya está instalado.`n`n" -f $estado.PawnIo.Version)
+    }
+    $texto += '¿Continuar?'
+    $respuesta = [System.Windows.Forms.MessageBox]::Show($texto, "$script:AppName - sensores avanzados", 'YesNo', 'Question', 'Button2')
+    if ($respuesta -ne 'Yes') { return }
+    $script:prSensorsBusy = $true
+    $script:btnPrSensorsOn.Enabled = $false
+    $script:btnPrPawnOff.Enabled = $false
+    $script:statusLabel.Text = 'Preparando los sensores avanzados...'
+    Add-TabLog $script:prLog 'Preparando los sensores avanzados (descarga desde GitHub). Si tarda o falla, comprueba la conexión y el cortafuegos.' 'STEP'
+    Show-TabBusy $tabPruebas 'Preparando los sensores avanzados (descarga y comprobación de la librería y del driver)...'
+    try {
+        Start-BackgroundCall -Name 'Sensores avanzados (Pruebas)' -Functions @('Install-PruebasSensorSupport') `
+            -Variables @{ prInstalarPawn = $instalarPawn } `
+            -Command 'Install-PruebasSensorSupport -InstallPawnIo $prInstalarPawn' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasSensorSupport $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasSensorSupport $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasSensorSupport {
+    param($Result, [string]$ErrorMessage)
+    $script:prSensorsBusy = $false
+    Hide-TabBusy $tabPruebas
+    $script:statusLabel.Text = 'Listo'
+    if ($Result) { foreach ($paso in @($Result.Steps)) { Add-TabLog $script:prLog $paso 'OK' } }
+    if (-not $Result -or -not $Result.Ok) {
+        $motivo = $ErrorMessage
+        if ($Result -and $Result.Error) { $motivo = $Result.Error }
+        Add-TabLog $script:prLog ('No se pudieron preparar los sensores avanzados: {0}' -f $motivo) 'ERROR'
+        Write-Diag ('Pruebas: sensores no preparados: ' + $motivo)
+        Update-PruebasSensorStatus
+        return
+    }
+    $motor = Initialize-PruebasEngine
+    if (-not $motor.Ok) {
+        Add-TabLog $script:prLog ('No se pudo preparar el motor de pruebas: {0}' -f $motor.Error) 'ERROR'
+        Update-PruebasSensorStatus
+        return
+    }
+    try {
+        $script:prSensors = [WinTaller.Pruebas.HardwareSensors]::Open($Result.Folder)
+        foreach ($linea in @($script:prSensors.Describe())) { Add-TabLog $script:prLog ('Sensores: {0}' -f $linea) }
+        $lectura = $script:prSensors.Read()
+        if (-not [double]::IsNaN($lectura.CpuTemp)) {
+            Add-TabLog $script:prLog ('Sensores avanzados activos: temperatura de la CPU {0} °C ({1}).' -f $lectura.CpuTemp, $lectura.CpuTempSensor) 'OK'
+        } else {
+            $extra = ''
+            if ($lectura.Error) { $extra = (' ({0})' -f $lectura.Error) }
+            Add-TabLog $script:prLog ('Los sensores se han cargado, pero no dan la temperatura de la CPU en este equipo{0}. Puede que el procesador o la placa no estén soportados.' -f $extra) 'WARN'
+        }
+    } catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        if ($script:prSensors) { try { $script:prSensors.Dispose() } catch { } }
+        $script:prSensors = $null
+        Add-TabLog $script:prLog ('No se pudo cargar la librería de sensores: {0}' -f $ex.Message) 'ERROR'
+        Write-Diag ('Pruebas: librería de sensores: ' + $ex.ToString())
+    }
+    Update-PruebasSensorStatus
+}
+
+# Quita PawnIO. Antes se cierran los sensores (sueltan el driver).
+function Remove-PruebasPawnIoDriver {
+    param([switch]$Ask)
+    if ($script:prRun -or $script:prSensorsBusy) { return }
+    if (-not $script:IsAdmin) { [void](Assert-Admin); return }
+    $estado = Get-PruebasPawnIoState
+    if (-not $estado.Installed) { Update-PruebasSensorStatus; return }
+    if ($Ask) {
+        $quien = 'Ya estaba instalado antes: puede que lo use otro programa del equipo (control de ventiladores, RGB, monitorización...).'
+        if ($estado.ByWinTaller) { $quien = 'Lo instaló WinTaller para las pruebas.' }
+        $r = [System.Windows.Forms.MessageBox]::Show(("¿Desinstalar el driver PawnIO {0}?`n`n{1}" -f $estado.Version, $quien), "$script:AppName - quitar PawnIO", 'YesNo', 'Question')
+        if ($r -ne 'Yes') { return }
+    }
+    if ($script:prSensors) {
+        try { $script:prSensors.Dispose() } catch { }
+        $script:prSensors = $null
+        Add-TabLog $script:prLog 'Sensores avanzados desactivados.'
+    }
+    $script:prSensorsBusy = $true
+    $script:btnPrSensorsOn.Enabled = $false
+    $script:btnPrPawnOff.Enabled = $false
+    $script:statusLabel.Text = 'Desinstalando PawnIO...'
+    Show-TabBusy $tabPruebas 'Desinstalando el driver PawnIO...'
+    try {
+        Start-BackgroundCall -Name 'Quitar PawnIO (Pruebas)' -Functions @('Remove-PruebasPawnIo') `
+            -Command 'Remove-PruebasPawnIo' `
+            -OnComplete { param($Result, $ErrorMessage) Complete-PruebasPawnIoRemoval $Result $ErrorMessage }
+    } catch {
+        Complete-PruebasPawnIoRemoval $null $_.Exception.Message
+    }
+}
+
+function Complete-PruebasPawnIoRemoval {
+    param($Result, [string]$ErrorMessage)
+    $script:prSensorsBusy = $false
+    Hide-TabBusy $tabPruebas
+    $script:statusLabel.Text = 'Listo'
+    if ($Result -and $Result.Ok) {
+        Add-TabLog $script:prLog 'Driver PawnIO desinstalado.' 'OK'
+    } else {
+        $motivo = $ErrorMessage
+        if ($Result -and $Result.Error) { $motivo = $Result.Error }
+        Add-TabLog $script:prLog ('No se pudo desinstalar PawnIO: {0}. Puedes quitarlo desde Configuración > Aplicaciones.' -f $motivo) 'ERROR'
+    }
+    Update-PruebasSensorStatus
+    if ($script:prPendingReport) {
+        $script:prPendingReport = $false
+        New-PruebasReport
+    }
+}
+
 function Set-PruebasControlState {
     param([bool]$Running)
     $script:btnPrStart.Enabled = -not $Running
     $script:btnPrStop.Enabled = $Running
+    if ($Running) {
+        $script:btnPrSensorsOn.Enabled = $false
+        $script:btnPrPawnOff.Enabled = $false
+    } else {
+        Update-PruebasSensorStatus
+    }
     $hayInforme = (-not $Running) -and $script:prLastReport -and (Test-Path -LiteralPath $script:prLastReport)
     $script:btnPrOpen.Enabled = [bool]$hayInforme
     $script:btnPrPrint.Enabled = [bool]$hayInforme
@@ -20119,6 +20943,7 @@ function Start-PruebasRun {
     try {
         $monitor = New-Object WinTaller.Pruebas.SystemMonitor -ArgumentList @(1000, [double]$mhz)
         $monitor.CpuTempLimit = [double]$limite
+        if ($script:prSensors) { $monitor.Sensors = $script:prSensors }
         $monitor.Start()
     } catch {
         Add-TabLog $script:prLog ('No se pudo iniciar el monitor del sistema: {0}' -f $_.Exception.Message) 'ERROR'
@@ -20133,6 +20958,7 @@ function Start-PruebasRun {
         StopRequested = $false; Elapsed = 0.0; DiskLimit = [int]$script:numPrDiskTemp.Value; DiskTemps = (New-Object System.Collections.ArrayList)
         DiskSensorBusy = $false; DiskSensorAt = [datetime]::MinValue; DiskTempWarned = $false; Smart = $null
         AutoStopped = $false; EventsBusy = $false; LoggedWhea = 0; WheaChecked = $false
+        UsesSensors = [bool]$script:prSensors
     }
     if ($script:prChart) {
         foreach ($serie in $script:prChart.Series) { $serie.Points.Clear() }
@@ -20432,7 +21258,7 @@ function Step-PruebasRun {
     # Una temperatura que no se mueve nada con el procesador cargado no es real:
     # muchas placas devuelven por ACPI un valor fijo. Se avisa una vez por serie y
     # se recuerda mientras WinTaller siga abierto.
-    if (-not $run.TempFixedWarned -and $script:prTempFixed -and $run.Monitor.TemperatureSource -ne 'no disponible') {
+    if (-not $run.TempFixedWarned -and $script:prTempFixed -and -not $run.UsesSensors -and $run.Monitor.TemperatureSource -ne 'no disponible') {
         $run.TempFixedWarned = $true
         Add-TabLog $script:prLog 'La temperatura de la CPU de este equipo es un valor fijo por ACPI (detectado antes): no se tiene en cuenta y la parada automática por temperatura no puede actuar. Vigila el equipo.' 'WARN'
     }
@@ -20476,8 +21302,8 @@ function Complete-PruebasStep {
     $s = $run.Current.GetSnapshot()
     $run.Elapsed += $s.ElapsedSeconds
     $muestras = @($run.Monitor.GetHistory() | Where-Object { $_.Time -ge $run.StepStarted })
-    $temps = Get-PruebasTemperatureSummary $muestras -KnownFixed:$script:prTempFixed
-    if ($temps.Constant) { $script:prTempFixed = $true }
+    $temps = Get-PruebasTemperatureSummary $muestras -KnownFixed:($script:prTempFixed -and -not $run.UsesSensors)
+    if ($temps.Constant -and -not $run.UsesSensors) { $script:prTempFixed = $true }
 
     $resultado = 'Correcta'
     if ($s.Errors -gt 0) { $resultado = 'Con errores' }
@@ -20580,9 +21406,10 @@ function Complete-PruebasRun {
     $script:prLastResult = [pscustomobject]@{
         Started = $run.Started; Ended = Get-Date; Tests = $resultados; TempLimit = $run.Limit
         TempSource = $run.Monitor.TemperatureSource; FrequencySource = $run.Monitor.FrequencySource
-        OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial -KnownFixed:$script:prTempFixed)
+        OnBattery = $run.OnBattery; Samples = $historial; Temperature = (Get-PruebasTemperatureSummary $historial -KnownFixed:($script:prTempFixed -and -not $run.UsesSensors))
         Smart = $run.Smart; WheaErrors = $run.Monitor.WheaErrors; WheaWarnings = $run.Monitor.WheaWarnings
         WheaDetails = @($run.Monitor.WheaDetails); WheaStatus = $run.Monitor.WheaStatus
+        UsesSensors = $run.UsesSensors; PawnIo = $null
     }
     try { $run.Monitor.Dispose() } catch { }
     $script:prRun = $null
@@ -20601,6 +21428,16 @@ function Complete-PruebasRun {
     $script:lblPrEstado.Text = ('Últimas pruebas: {0} · {1}' -f $texto, (Get-Date).ToString('HH:mm'))
     $script:prProgress.Value = 1000
     Set-PruebasValue 'Restante' '00:00'
+    $pawn = Get-PruebasPawnIoState
+    if ($pawn.ByWinTaller) {
+        $r = [System.Windows.Forms.MessageBox]::Show(("Las pruebas han terminado.`n`nPara leer los sensores se instaló el driver PawnIO {0}. ¿Desinstalarlo ahora?`n`nSi es el equipo de un cliente, lo recomendable es quitarlo." -f $pawn.Version), "$script:AppName - quitar PawnIO", 'YesNo', 'Question')
+        if ($r -eq 'Yes') {
+            $script:prPendingReport = $true
+            Remove-PruebasPawnIoDriver
+            return
+        }
+        Add-TabLog $script:prLog 'PawnIO sigue instalado. Quítalo con «Quitar driver PawnIO» antes de entregar el equipo.' 'WARN'
+    }
     New-PruebasReport
 }
 
@@ -20609,6 +21446,7 @@ $script:prLastReport = $null
 $script:prReportBusy = $false
 function New-PruebasReport {
     if (-not $script:prLastResult -or $script:prReportBusy) { return }
+    try { $script:prLastResult.PawnIo = Get-PruebasPawnIoState } catch { }
     $script:prReportBusy = $true
     $script:statusLabel.Text = 'Creando el informe de las pruebas...'
     Add-TabLog $script:prLog 'Creando el informe (datos del equipo, resultados, temperaturas, discos y eventos)...'
@@ -20671,6 +21509,14 @@ function Stop-PruebasNow {
     Write-Diag 'Pruebas: prueba detenida al cerrar la ventana.'
 }
 
+# Al cerrar WinTaller: suelta los sensores y recuerda quitar PawnIO si lo instaló.
+function Close-PruebasSensor {
+    if ($script:prSensors) {
+        try { $script:prSensors.Dispose() } catch { }
+        $script:prSensors = $null
+    }
+}
+
 $script:cmbPrModo.add_SelectedIndexChanged({ Update-PruebasModeDetail })
 $script:cmbPrDisk.add_SelectedIndexChanged({ Update-PruebasDiskNote })
 $script:numPrDiskGB.add_ValueChanged({ Update-PruebasDiskNote })
@@ -20682,6 +21528,8 @@ $script:btnPrStart.add_Click({
     }
 })
 $script:btnPrStop.add_Click({ Stop-PruebasRun })
+$script:btnPrSensorsOn.add_Click({ Enable-PruebasSensor })
+$script:btnPrPawnOff.add_Click({ Remove-PruebasPawnIoDriver -Ask })
 $script:btnPrOpen.add_Click({ Open-PruebasReport })
 $script:btnPrPrint.add_Click({ Open-PruebasReport -Print })
 $script:prTimer.add_Tick({
@@ -20709,6 +21557,7 @@ $script:prRamMem = $null
 $script:prRamBusy = $false
 $script:prLastSmart = $null
 $script:prTempFixed = $false
+$script:prPendingReport = $false
 Update-PruebasModeDetail
 Set-PruebasProfile 'rapido'
 Add-TabLog $script:prLog 'Elige un perfil (o marca las pruebas a mano) y pulsa «Iniciar prueba». Nada de lo que se hace aquí cambia la configuración del equipo.'
@@ -21058,6 +21907,7 @@ function Invoke-TabActivated {
         Update-PruebasCpuInfo
         Request-PruebasRamPlan
         Update-PruebasDiskTarget
+        if (-not $script:prRun) { Update-PruebasSensorStatus }
         return
     }
 
@@ -21170,6 +22020,7 @@ foreach ($subControl in @($script:subSistema, $script:subOptim, $script:subProgr
 # ---------------------------------------------------------------------------
 
 $script:form.add_Shown({
+    Close-Splash
     [System.Windows.Forms.Application]::DoEvents()
     try { Invoke-TabActivated (Get-CurrentSubTab) } catch { }
 
@@ -21874,6 +22725,7 @@ if ($UiSmokeTest) {
 }
 
 Write-Diag 'Controles creados. Mostrando la ventana...'
+Update-Splash 'Abriendo la ventana...' 97
 [void]$script:form.ShowDialog()
 
 Write-Diag 'La ventana se ha cerrado. Saliendo.'
@@ -21883,6 +22735,7 @@ if ($script:instanceMutex) {
     $script:instanceMutex.Dispose()
 }
 } catch {
+    Close-Splash
     Show-FatalError -Message $_.Exception.Message -Detail $_.Exception.ToString()
     exit 1
 }
