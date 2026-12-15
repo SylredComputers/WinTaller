@@ -7309,13 +7309,14 @@ function Get-PruebasPawnIoState {
             break
         } catch { }
     }
-    $estado.ByWinTaller = $estado.Installed -and (Test-Path -LiteralPath (Get-PruebasPawnIoMarker))
+    # [IO.File]::Exists no falla sin permisos (la carpeta es solo para administradores).
+    $estado.ByWinTaller = $estado.Installed -and [System.IO.File]::Exists((Get-PruebasPawnIoMarker))
     return $estado
 }
 
 function Get-PruebasSensorStatus {
     $carpeta = Get-PruebasSensorFolder
-    $faltan = @($script:PruebasLhm.Files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $carpeta $_)) })
+    $faltan = @($script:PruebasLhm.Files | Where-Object { -not [System.IO.File]::Exists((Join-Path $carpeta $_)) })
     return [pscustomobject]@{ LibReady = ($faltan.Count -eq 0); Folder = $carpeta; PawnIo = (Get-PruebasPawnIoState) }
 }
 
